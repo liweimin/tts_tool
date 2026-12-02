@@ -1,6 +1,13 @@
-# TTS Reader (Windows)
+# TTS Reader (Windows & Android)
 
-Win10/Win11 桌面常驻工具。  
+Win10/Win11 桌面常驻工具，现已同步提供 **Android 原生版（位于 [`android/`](android/README.md)）**。
+
+> **Android 版亮点（v0.2.1，约 25 MB 纯 64 位）**：支持与网易云 / QQ 音乐等后台音频**同时播放**（不中断音乐、独立调节朗读音量）；边缘半隐身悬浮球**轻点读剪贴板、长按 0.4 秒原地局部框选截屏离线 OCR 识字朗读**（不写相册、零录屏弹窗）；支持划词「AI朗读」、Markdown 朗读清洗、微软 Edge 超自然语音与本地离线降级。详见 [`android/README.md`](android/README.md)，推送代码后由 [`.github/workflows/android-apk.yml`](.github/workflows/android-apk.yml) 自动编译出 APK。
+
+---
+
+## Windows 桌面版介绍
+
 在任意应用里选中文本后按快捷键（默认 `Alt+Q`）即可朗读。
 再次选中文本并触发快捷键时，会立即打断当前朗读并播放新文本。
 也支持截图 OCR 朗读（默认 `Alt+R`），截图内容全程走内存链路，不占用系统剪贴板。

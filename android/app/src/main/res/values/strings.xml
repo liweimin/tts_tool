@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">TTS 朗读</string>
+    <string name="action_process_text_label">AI朗读</string>
+    <string name="action_share_label">TTS 朗读</string>
+    <string name="tile_read_clipboard">朗读剪贴板</string>
+    <string name="tile_region_ocr">框选识字</string>
+    <string name="accessibility_service_label">TTS 朗读 · 框选识字</string>
+    <string name="accessibility_service_description">仅用于在你长按悬浮球或点击「框选识字」时获取当前屏幕画面以离线识别局部文字，不收集或上传任何界面内容。</string>
+</resources>

@@ -12,3 +12,15 @@ config.json
 upx.exe
 upx.zip
 upx-*/
+
+# Android
+.android-toolchain/
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+android/captures/
+android/*.iml
+android/app/*.iml
+
