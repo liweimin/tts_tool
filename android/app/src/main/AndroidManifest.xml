@@ -22,7 +22,7 @@
         android:name=".TtsReaderApp"
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
-        android:label="@string/app_name"
+        android:label="${ttsAppLabel}"
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:theme="@style/Theme.TTSReader"
@@ -94,7 +94,7 @@
             android:taskAffinity=""
             android:theme="@style/Theme.TTSReader.Translucent" />
 
-        <!-- 全屏定格框选微调确认页 -->
+        <!-- 全屏截图框选朗读页 -->
         <activity
             android:name=".trigger.RegionSelectActivity"
             android:excludeFromRecents="true"
@@ -123,14 +123,14 @@
         <service
             android:name=".service.ScreenCaptureAccessibilityService"
             android:exported="true"
-            android:label="@string/accessibility_service_label"
+            android:label="${ttsAccessibilityLabel}"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
             <meta-data
                 android:name="android.accessibilityservice"
-                android:resource="@xml/accessibility_service_config" />
+                android:resource="${ttsAccessibilityConfig}" />
         </service>
 
         <!-- 下拉通知栏快捷磁贴：点一下朗读剪贴板 -->
@@ -150,7 +150,7 @@
             android:name=".service.QuickOcrTileService"
             android:exported="true"
             android:icon="@drawable/ic_tile_read"
-            android:label="@string/tile_region_ocr"
+            android:label="${ttsOcrTileLabel}"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />

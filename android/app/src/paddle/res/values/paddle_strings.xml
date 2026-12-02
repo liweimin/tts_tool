@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name_paddle">AI朗读 Paddle</string>
+    <string name="paddle_accessibility_label">AI朗读 Paddle 划词和截屏</string>
+    <string name="paddle_accessibility_description">识别当前选区并显示「读选区」。点击后朗读所选文字。使用框选识字时截取选区供 PaddleOCR 在本地识别。</string>
+    <string name="paddle_tile_region_ocr">框选识字 · Paddle</string>
+</resources>

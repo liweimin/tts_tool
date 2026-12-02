@@ -6,6 +6,7 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.liweimin.ttsreader.trigger.OcrCaptureTriggerActivity
+import com.liweimin.ttsreader.ui.XiaomiPermissionHelper
 
 /**
  * 下拉控制中心「框选识字」快捷磁贴：
@@ -16,7 +17,7 @@ class QuickOcrTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         qsTile?.apply {
-            state = if (ScreenCaptureAccessibilityService.isRunning()) {
+            state = if (XiaomiPermissionHelper.isAccessibilityServiceEnabled(this@QuickOcrTileService)) {
                 Tile.STATE_INACTIVE
             } else {
                 Tile.STATE_UNAVAILABLE

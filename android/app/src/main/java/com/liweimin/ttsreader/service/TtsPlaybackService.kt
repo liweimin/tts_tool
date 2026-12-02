@@ -11,6 +11,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -226,7 +227,7 @@ class TtsPlaybackService : Service() {
 
         currentJob = serviceScope.launch(Dispatchers.IO) {
             try {
-                val text = ImageOcrHelper.recognizeBitmap(bitmap)
+                val text = ImageOcrHelper.recognizeBitmap(applicationContext, bitmap)
                 if (!isGenActive(gen)) return@launch
                 if (text.isBlank()) {
                     AppLogger.w(TAG, "No text recognized from cropped region.")
@@ -656,7 +657,13 @@ class TtsPlaybackService : Service() {
                 action = ACTION_SPEAK_BITMAP
                 putExtra(EXTRA_SOURCE, source)
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (e: RuntimeException) {
+                PlaybackStateStore.discardPendingOcrBitmap(bitmap)
+                AppLogger.e(TAG, "Failed to start region OCR playback", e)
+                Toast.makeText(context, "无法启动截图朗读，请重试", Toast.LENGTH_SHORT).show()
+            }
         }
 
         fun togglePause(context: Context) {

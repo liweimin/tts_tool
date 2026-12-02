@@ -52,48 +52,33 @@
 
 ---
 
-# Android 客户端交接说明 (v0.2.1, `android/`)
+# Android 客户端交接说明
 
-## 1. 当前状态与定位
-- 原生 **Kotlin + Jetpack Compose** 实现（包名 `com.liweimin.ttsreader`，minSdk 26 / targetSdk 35，versionCode 3 / versionName `0.2.1`）。
-- 核心场景：小米手机（HyperOS / MIUI）上在 ChatGPT、Gemini、微信、小红书等 App 中**边听后台音乐边朗读**（默认混音模式不抢音频焦点，不顶掉音乐锁屏卡片）。
-- 产物：纯 64 位瘦身包（`arm64-v8a`）约 **25 MB**（内置离线中英文 ML Kit OCR 模型）。
+## 当前版本
 
-## 2. 核心模块地图 (`android/app/src/main/java/com/liweimin/ttsreader/`)
-- **语音与音频**：
-  - `core/EdgeTtsClient.kt`：微软 Edge 神经网络语音 WebSocket 客户端（主端点 `api.msedgeservices.com`、`Sec-MS-GEC` 精确整数计算、403 时钟偏移校准、429 换新令牌退避重试）。
-  - `core/AudioPlaybackManager.kt`：默认 `MIX` 混音播放（不申请音频焦点）、独立音量实时生效、本地 Android `TextToSpeech` 离线降级与超时保护。
-  - `core/TextChunker.kt`：首段 ~110 字、后续 ~320 字自然句界分片，配合单段预合成兼顾低延迟与防微软 429 限流。
-- **文本处理与翻译 / OCR**：
-  - `core/MarkdownCleaner.kt`：去除 ChatGPT / Gemini 回复中的 `#`、`**`、URL、表格线，默认跳过大段代码块。
-  - `core/TextTranslator.kt`：复刻桌面版 `v0.6.4` 中英混排防误翻规则；双通道免 Key 翻译（Google 2.5s 快超时 → MyMemory ≤340 字分段直连，避开 500 字符上限）。
-  - `core/ImageOcrHelper.kt`：ML Kit Chinese bundled 离线 OCR（支持 `Uri` 与内存 `Bitmap`，自动消除中文字符间多余空格）。
-- **悬浮交互与系统入口**：
-  - `service/TtsPlaybackService.kt`：抢占式前台播放服务（已修复服务退出后点重播触发前台服务超时崩溃的问题）。
-  - `service/FloatingTriggerService.kt`：贴边半隐身悬浮球（轻点读剪贴板/停止、拖动吸边、长按 0.36s 微震动触发框选 OCR）。
-  - `service/ScreenCaptureAccessibilityService.kt`：Android 11+ 无障碍 `takeScreenshot()` 纯内存静默截屏（不写相册、不弹录屏确认框）。
-  - `service/RegionOverlayController.kt`：基于 `WindowManager` 的全屏悬浮框选微调蒙层（绕开小米「后台弹出界面」静默拦截，支持四角微调与选框下方「重选 / 读」确认）。
-  - `trigger/ProcessTextActivity.kt`（划词菜单「AI朗读」）、`trigger/ShareReceiveActivity.kt`（分享文本/异步拷贝图片 OCR）、`service/QuickReadTileService.kt` & `QuickOcrTileService.kt`（下拉控制中心双磁贴）。
-- **界面与权限**：
-  - `ui/MainActivity.kt` & `ui/XiaomiPermissionHelper.kt`：朗读台 / 设置 / 运行日志三 Tab + 小米权限自检页（悬浮窗、无障碍、通知、省电无限制、小米权限管理入口）。
+从 `main` 继续开发 **AI朗读 Paddle 0.2.3**。默认构建的应用 ID 是 `com.liweimin.ttsreader.paddle`，versionCode 为 5，适用于 ARM64 手机上安装的 APK 约 46.25 MiB。框选截屏功能需要 Android 11 或更高版本。电脑端和 Android 的构建入口相互独立。
 
-## 3. 已排查并修复的小米真机关键坑
-1. **其他 App 内长按弹不出框选**：已从启动 Activity 改为 `RegionOverlayController` 全屏悬浮窗直出，彻底免疫小米「后台弹出界面」拦截。
-2. **小米本地离线语音初始化返回 `-1`**：已在 `AndroidManifest.xml` 补齐 `<queries>` 声明 `android.intent.action.TTS_SERVICE`。
-3. **长文本框选偶发微软 `HTTP 429`**：已放大分片字数、降低预合成并发至 1、主端点遇 429 退避重试不再直跳废弃旧端点。
-4. **国内无代理英文长图翻译失败**：Google 超时缩为 2.5s，MyMemory 严格按 ≤340 字分段直连（避开单次 500 字符硬限制）。
-5. **播完点重播崩溃**：`TtsPlaybackService` 与首页重播统一从全局 `PlaybackStateStore` 恢复原文并严格满足前台服务生命周期。
+## 本轮修改
 
-## 4. 在另一台电脑上继续开发 / 打包
-- **无需本地装环境**：直接修改 `android/` 后推送 `main`（或在 GitHub Actions 手动运行 `Build Android APK`），云端自动跑单元测试并生成 `tts-reader-android.apk` Artifact（路径见 `.github/workflows/android-apk.yml`）。
-- **本地隔离构建命令**（若本地已配 JDK 17 + Gradle 8.9 + Android SDK 35，且路径含中文建议 `subst T: "<repo>"`）：
-  - 跑单测并打 64 位手机瘦身包：`gradle testDebugUnitTest assembleRelease -PabiFilter=arm64 --no-daemon`
-  - 打模拟器测试包：`gradle assembleRelease -PabiFilter=x86_64 --no-daemon`
-  - 签名说明：若设置环境变量 `TTS_KEYSTORE_PATH / TTS_KEYSTORE_PASSWORD / TTS_KEY_ALIAS / TTS_KEY_PASSWORD` 则用固定密钥签名，否则自动回退到 debug 签名（注意不同电脑未共享同一 keystore 时，手机需先卸载旧签名版再装）。
+1. 悬浮球和控制中心磁贴复用 `ui/RegionSelectionLayout.kt`。拖动框住文字，松手后自动识别并朗读。默认长按悬浮球打开选区，设置里可以打开「轻点悬浮球直接框选」。
+2. Android 默认使用 `android/app/src/paddle/` 下的 PP-OCRv5_mobile 检测与识别模型，通过 ONNX Runtime 在本机识别。构建任务校验上游模型的 SHA-256，识别模型保留原权重并在输出端加入 ArgMax，应用每行只接收字的编号。`core/OcrTextFormatter.kt` 根据文字边界、标点和列表项处理跨行，合并段内折行并保留段落间隔。
+3. `service/SelectionReadOverlay.kt` 增加了读取安卓无障碍选字事件的位置范围，点击「读选区」前重新验证选区。能否出现按钮依赖当前应用把选区交给系统。
+4. `service/ScreenCaptureAccessibilityService.kt` 和 `ui/XiaomiPermissionHelper.kt` 分开读取系统开关和服务连接状态。系统开关已启用时，悬浮球和磁贴会短暂等待重连。仍未连接时只提示暂不可用，检测到开关关闭时才打开系统设置。相关日志为 `Screenshot unavailable: enabled=..., connected=false`。
 
-## 5. 今晚小米真机重点验收清单
-1. 在微信 / ChatGPT / Gemini 任意界面**长按悬浮球 0.4 秒** → 是否立刻弹出全屏框选蒙层（即使不开「后台弹出界面」）→ 拖动四角微调后点「读」→ 是否快速离线识字并用晓晓出声。
-2. 框选 **200~600 字中文或英文长段** → 检查是否顺利播完、英文能否不开代理走 MyMemory 分段译读。
-3. 观察 App「日志」页：确认已不再出现 `Local Android TextToSpeech init returned status=-1`（断网时小米本地语音可正常兜底）。
-4. 边放音乐边朗读 + 锁屏续播 + 播完后点首页「重播」确认零闪退。
+## 验证记录
 
+- Paddle 0.2.2 在 Android 15 模拟器完成两种选字方式、悬浮球轻点框选和松手朗读测试。跨行测试确认同一句合并并保留真实段落。两组单行对照的识别输出一致，模拟器测得识别时间下降。
+- REDMI Turbo 5 的实际日志显示，一次框选识别了 102 字、5 行，模型加载、检测、识别和排版合计约 1 秒，随后已开始朗读。未取得同设备同样例的旧版对照耗时。
+- Paddle 0.2.3 的 ARM64 和 x86_64 APK 已构建，11 个 Kotlin 单元测试通过。Android 15 模拟器覆盖安装后，回桌面再打开，系统无障碍开关保持开启。ARM64 APK 与上一版 Paddle 使用同一证书，可覆盖原先使用该证书安装的版本。
+
+## 遗留问题
+
+- REDMI Turbo 5 在最近任务画面里上滑清理后，用户实测「AI朗读 Paddle」的系统无障碍开关变成关闭。小米文档将该操作归类为主动结束进程。系统开关一旦关闭，需要用户重新开启。应用可以处理已开启时的重连，无法自行重开系统授权。下一次真机测试建议区分「按返回或回桌面」「在最近任务里上滑清理」并记录操作前后的开关状态。普通使用时可以直接返回桌面，保留后台悬浮球。 [小米进程管理说明](https://dev.mi.com/xiaomihyperos/documentation/detail?pId=1607) · [Android 无障碍服务生命周期](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService)
+- 真机在多个应用中仍未出现「读选区」。当前可用入口是悬浮球框选，也可以将手机系统截图作为图片分享到「TTS 朗读」。若继续排查选字，使用测试文字记录事件是否抵达和选区起止位置，避免记录正文。 [安卓选区事件说明](https://developer.android.com/reference/android/view/accessibility/AccessibilityRecord#getFromIndex())
+- 控制中心磁贴在慢速模拟器上有过截到尚未收起的下拉面板的情况。`trigger/OcrCaptureTriggerActivity.kt` 目前等 280 毫秒后截图。若真机复现，优先检查面板收起和截图的顺序。
+
+## 换电脑构建
+
+- 拉取仓库 `main` 后在 `android/` 工作。使用 JDK 17、Gradle 8.9、Android SDK 35。本地手机包命令为 `gradle testDebugUnitTest assembleRelease -PabiFilter=arm64 --no-daemon`。模拟器可将 `arm64` 换为 `x86_64`。
+- GitHub Actions 的 `Build Android APK` 使用同一默认构建，产物 `tts-reader-android.apk` 在对应运行的 Artifacts 中。首次构建需要下载 Gradle 依赖和模型。本地已有校验通过的模型可传 `-PpaddleAssetCache=<模型目录>`，其中包含 `det.onnx`、`rec.onnx` 和 `dict-source.txt`。
+- 在另一台电脑覆盖真机上已安装的版本，需要同一个签名密钥。使用 `TTS_KEYSTORE_PATH`、`TTS_KEYSTORE_PASSWORD`、`TTS_KEY_ALIAS`、`TTS_KEY_PASSWORD` 配置本地签名。按安全渠道迁移密钥，GitHub Actions 产物的调试签名可以与本地包使用不同证书。

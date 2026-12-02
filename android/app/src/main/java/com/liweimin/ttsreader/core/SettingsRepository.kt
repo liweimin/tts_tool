@@ -83,6 +83,7 @@ data class UserSettings(
     val maxChars: Int = 12000,
     val floatingButtonEnabled: Boolean = false,
     val floatingHalfHide: Boolean = true,
+    val floatingTapToSelect: Boolean = false,
     val floatingButtonYFraction: Float = 0.42f,
     val floatingButtonOnRight: Boolean = true,
 )
@@ -101,6 +102,7 @@ class SettingsRepository(private val context: Context) {
         val MAX_CHARS = intPreferencesKey("max_chars")
         val FLOATING_ENABLED = booleanPreferencesKey("floating_enabled")
         val FLOATING_HALF_HIDE = booleanPreferencesKey("floating_half_hide")
+        val FLOATING_TAP_TO_SELECT = booleanPreferencesKey("floating_tap_to_select")
         val FLOATING_Y_FRACTION = floatPreferencesKey("floating_y_fraction")
         val FLOATING_ON_RIGHT = booleanPreferencesKey("floating_on_right")
     }
@@ -151,6 +153,10 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.FLOATING_HALF_HIDE] = enabled }
     }
 
+    suspend fun updateFloatingTapToSelect(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.FLOATING_TAP_TO_SELECT] = enabled }
+    }
+
     suspend fun updateFloatingPosition(yFraction: Float, onRight: Boolean) {
         context.dataStore.edit {
             it[Keys.FLOATING_Y_FRACTION] = yFraction.coerceIn(0.12f, 0.85f)
@@ -171,6 +177,7 @@ class SettingsRepository(private val context: Context) {
             maxChars = (prefs[Keys.MAX_CHARS] ?: 12000).coerceIn(500, 30000),
             floatingButtonEnabled = prefs[Keys.FLOATING_ENABLED] ?: false,
             floatingHalfHide = prefs[Keys.FLOATING_HALF_HIDE] ?: true,
+            floatingTapToSelect = prefs[Keys.FLOATING_TAP_TO_SELECT] ?: false,
             floatingButtonYFraction = (prefs[Keys.FLOATING_Y_FRACTION] ?: 0.42f).coerceIn(0.12f, 0.85f),
             floatingButtonOnRight = prefs[Keys.FLOATING_ON_RIGHT] ?: true,
         )

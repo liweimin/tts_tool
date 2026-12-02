@@ -90,6 +90,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.liweimin.ttsreader.BuildConfig
 import com.liweimin.ttsreader.core.AppLogger
 import com.liweimin.ttsreader.core.AudioFocusMode
 import com.liweimin.ttsreader.core.SettingsRepository
@@ -374,7 +375,11 @@ private fun HomeReaderTab(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "轻点读剪贴板（播放中轻点即停），长按 0.4 秒原地框选屏幕任意文字识字朗读。",
+                            text = if (BuildConfig.PADDLE_OCR && settings.floatingTapToSelect) {
+                                "轻点框选，松手自动朗读。播放中轻点停止。"
+                            } else {
+                                "轻点读剪贴板（播放中轻点即停），长按 0.4 秒框选屏幕文字。"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -404,12 +409,16 @@ private fun HomeReaderTab(
                         color = MaterialTheme.colorScheme.primary,
                     )
                     Text(
-                        text = "• 长按悬浮球框选：跳过复制，直接画框微调后点「读」（通吃微信/小红书/AI App）",
+                        text = "• 长按悬浮球框选：拖动选出屏幕上的文字，松手自动朗读。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        text = "• 划词直读：任意 App 选中文字后，点弹出菜单里的「AI朗读」",
+                        text = if (BuildConfig.PADDLE_OCR) {
+                            "• 划词直读：出现「读选区」或「AI朗读」时，点一下就能读选中文字。"
+                        } else {
+                            "• 划词直读：选中文字后，点系统菜单里的「AI朗读」。"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -860,6 +869,14 @@ private fun SettingsTab(
                 checked = settings.floatingHalfHide,
                 onCheckedChange = { v -> scope.launch { settingsRepository.updateFloatingHalfHide(v) } },
             )
+            if (BuildConfig.PADDLE_OCR) {
+                SwitchSettingRow(
+                    title = "轻点悬浮球直接框选",
+                    subtitle = "其他 App 里点一下悬浮球，框住文字后松手即读",
+                    checked = settings.floatingTapToSelect,
+                    onCheckedChange = { v -> scope.launch { settingsRepository.updateFloatingTapToSelect(v) } },
+                )
+            }
         }
 
         // 4. 小米手机权限自检

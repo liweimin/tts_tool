@@ -1,0 +1,6 @@
+This app bundles the PaddlePaddle PP-OCRv5 mobile ONNX models and OCR dictionary.
+They are distributed under the Apache License, Version 2.0, included in this directory.
+
+https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx
+https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx
+https://github.com/PaddlePaddle/PaddleOCR

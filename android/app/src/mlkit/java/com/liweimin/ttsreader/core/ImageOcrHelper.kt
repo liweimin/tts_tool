@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
@@ -20,44 +21,48 @@ object ImageOcrHelper {
 
     private const val TAG = "ImageOCR"
 
-    // 消除中文字符间偶发多余空格（延续桌面版 v0.6.0 的中文 OCR 流畅修复）
-    private val cjkSpaceRegex = Regex("([\\u4e00-\\u9fff\\u3000-\\u303f\\uff00-\\uffef])\\s+(?=[\\u4e00-\\u9fff\\u3000-\\u303f\\uff00-\\uffef])")
-
     suspend fun recognizeText(context: Context, imageUri: Uri): String = withContext(Dispatchers.IO) {
         val inputImage = InputImage.fromFilePath(context, imageUri)
-        recognizeInputImage(inputImage, "shared image")
+        recognizeInputImage(inputImage, "shared image") { OcrTextFormatter.cleanLines(it.text.orEmpty()) }
     }
 
-    suspend fun recognizeBitmap(bitmap: Bitmap): String = withContext(Dispatchers.IO) {
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun recognizeBitmap(context: Context, bitmap: Bitmap): String = withContext(Dispatchers.IO) {
         val inputImage = InputImage.fromBitmap(bitmap, 0)
-        recognizeInputImage(inputImage, "screen region bitmap")
+        recognizeInputImage(inputImage, "screen region bitmap") { result ->
+            val blocks = result.textBlocks.map { block ->
+                block.lines.map { line ->
+                    val verticalBounds = line.boundingBox?.let { it.top..it.bottom }
+                    OcrTextFormatter.Line(line.text, verticalBounds)
+                }
+            }
+            OcrTextFormatter.joinScreenLines(blocks).ifBlank {
+                OcrTextFormatter.cleanLines(result.text.orEmpty())
+            }
+        }
     }
 
-    private suspend fun recognizeInputImage(inputImage: InputImage, label: String): String {
+    private suspend fun recognizeInputImage(
+        inputImage: InputImage,
+        label: String,
+        formatText: (Text) -> String,
+    ): String {
         val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
         return try {
-            val rawText = suspendCancellableCoroutine<String> { cont ->
+            val result = suspendCancellableCoroutine<Text> { cont ->
                 recognizer.process(inputImage)
                     .addOnSuccessListener { result ->
-                        if (cont.isActive) cont.resume(result.text.orEmpty())
+                        if (cont.isActive) cont.resume(result)
                     }
                     .addOnFailureListener { exc ->
                         if (cont.isActive) cont.resumeWithException(exc)
                     }
             }
-            val cleaned = cleanOcrText(rawText)
+            val cleaned = formatText(result)
             AppLogger.i(TAG, "Recognized ${cleaned.length} chars from $label.")
             cleaned
         } finally {
             recognizer.close()
         }
-    }
-
-    private fun cleanOcrText(raw: String): String {
-        if (raw.isBlank()) return ""
-        return raw.lines()
-            .map { line -> cjkSpaceRegex.replace(line.trim(), "$1") }
-            .filter { it.isNotEmpty() }
-            .joinToString("\n")
     }
 }

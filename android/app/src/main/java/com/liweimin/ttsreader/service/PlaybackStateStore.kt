@@ -69,8 +69,12 @@ object PlaybackStateStore {
         capturedScreenBitmap?.takeIf { !it.isRecycled }
     }
 
-    fun clearCapturedScreenBitmap() {
-        setCapturedScreenBitmap(null)
+    fun releaseCapturedScreenBitmap(bitmap: Bitmap, recycleBitmap: Boolean = true) {
+        synchronized(bitmapLock) {
+            if (capturedScreenBitmap !== bitmap) return
+            capturedScreenBitmap = null
+            if (recycleBitmap && !bitmap.isRecycled) bitmap.recycle()
+        }
     }
 
     fun setPendingOcrBitmap(bitmap: Bitmap?) {
@@ -87,6 +91,12 @@ object PlaybackStateStore {
         val bmp = croppedOcrBitmap
         croppedOcrBitmap = null
         bmp?.takeIf { !it.isRecycled }
+    }
+
+    fun discardPendingOcrBitmap(bitmap: Bitmap) {
+        synchronized(bitmapLock) {
+            if (croppedOcrBitmap === bitmap) setPendingOcrBitmap(null)
+        }
     }
 
     fun recordHistory(

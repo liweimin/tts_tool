@@ -29,6 +29,7 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.liweimin.ttsreader.BuildConfig
 import com.liweimin.ttsreader.R
 import com.liweimin.ttsreader.TtsReaderApp
 import com.liweimin.ttsreader.core.AppLogger
@@ -38,8 +39,10 @@ import com.liweimin.ttsreader.ui.MainActivity
 import com.liweimin.ttsreader.ui.XiaomiPermissionHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -47,7 +50,7 @@ import kotlin.math.abs
 /**
  * 贴边悬浮朗读球：
  * - 轻点一下：读取剪贴板开播（朗读中轻点即停）；
- * - 原地长按 0.35 秒（微震动）：自动藏球静默截屏 → 弹出局部框选微调页 → 点「读」离线 OCR 朗读；
+ * - 原地长按 0.36 秒（微震动）：自动藏球静默截屏 → 框选文字 → 松手后离线 OCR 朗读；
  * - 按住直接拖动：上下移位并自动吸边；
  * - 支持「待机半隐身贴边」，平时缩进边缘降低存在感，系统截屏时不突兀。
  */
@@ -67,11 +70,13 @@ class FloatingTriggerService : Service() {
 
     private var waitingForClipboardFocus = false
     private var fallbackRunnable: Runnable? = null
+    private var captureStartJob: Job? = null
 
     private var screenWidth = 1080
     private var screenHeight = 2400
     private var isOnRightEdge = true
     private var halfHideEnabled = true
+    private var tapToSelect = false
 
     override fun onCreate() {
         super.onCreate()
@@ -103,6 +108,7 @@ class FloatingTriggerService : Service() {
                 val settings = settingsRepository.getCurrent()
                 isOnRightEdge = settings.floatingButtonOnRight
                 halfHideEnabled = settings.floatingHalfHide
+                tapToSelect = BuildConfig.PADDLE_OCR && settings.floatingTapToSelect
                 createFloatingOverlay(settings.floatingButtonYFraction, settings.floatingButtonOnRight)
                 PlaybackStateStore.setFloatingRunning(true)
                 observeStates()
@@ -138,7 +144,7 @@ class FloatingTriggerService : Service() {
         val notification: Notification = NotificationCompat.Builder(this, TtsReaderApp.CHANNEL_FLOATING)
             .setSmallIcon(R.drawable.ic_tile_read)
             .setContentTitle("悬浮朗读按钮运行中")
-            .setContentText("轻点读剪贴板 · 长按框选屏幕文字")
+            .setContentText("长按框选屏幕文字")
             .setContentIntent(openAppIntent)
             .setOngoing(true)
             .setSilent(true)
@@ -167,6 +173,7 @@ class FloatingTriggerService : Service() {
         scope.launch {
             settingsRepository.settingsFlow.collectLatest { settings ->
                 halfHideEnabled = settings.floatingHalfHide
+                tapToSelect = BuildConfig.PADDLE_OCR && settings.floatingTapToSelect
                 updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
             }
         }
@@ -206,7 +213,7 @@ class FloatingTriggerService : Service() {
         }
 
         val bubble = TextView(this).apply {
-            text = "读"
+            text = if (tapToSelect) "框" else "读"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             gravity = Gravity.CENTER
@@ -277,7 +284,7 @@ class FloatingTriggerService : Service() {
             if (!moved) {
                 longPressTriggered = true
                 performHapticTick()
-                onMainBubbleLongPressed()
+                captureScreenRegion()
             }
         }
 
@@ -360,51 +367,58 @@ class FloatingTriggerService : Service() {
         val phase = PlaybackStateStore.uiState.value.phase
         if (phase == PlaybackPhase.SPEAKING || phase == PlaybackPhase.PREPARING || phase == PlaybackPhase.PAUSED) {
             TtsPlaybackService.stop(this)
+        } else if (tapToSelect) {
+            captureScreenRegion()
         } else {
             requestClipboardReadAndSpeak()
         }
     }
 
     /**
-     * 长按悬浮球 0.36 秒：先藏起悬浮球 → 调无障碍静默截屏 → 直接叠加全屏悬浮框选蒙层（不走 Activity，免疫小米后台弹出拦截！）→ 点「读」开播。
+     * 隐藏悬浮球并静默截屏，在全屏悬浮窗中框选文字，松手后自动朗读。
      */
-    private fun onMainBubbleLongPressed() {
-        if (regionOverlayController.isShowing()) return
-        val a11y = ScreenCaptureAccessibilityService.instance
-        if (a11y == null) {
-            updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
-            Toast.makeText(
-                this,
-                "请先在「设置 → 小米权限自检」开启无障碍服务以使用框选识字",
-                Toast.LENGTH_LONG,
-            ).show()
-            XiaomiPermissionHelper.openAccessibilitySettings(this)
-            return
-        }
+    private fun captureScreenRegion() {
+        if (rootContainer?.visibility != View.VISIBLE || regionOverlayController.isShowing() ||
+            captureStartJob?.isActive == true
+        ) return
 
-        AppLogger.i(TAG, "Long-press detected: hiding overlay and capturing screen for region OCR.")
-        rootContainer?.visibility = View.INVISIBLE
-
-        mainHandler.postDelayed({
-            a11y.captureScreenToMemory { bitmap ->
-                if (bitmap != null) {
-                    regionOverlayController.show(
-                        bitmap = bitmap,
-                        onConfirmCrop = { cropped ->
-                            TtsPlaybackService.speakBitmap(this, cropped, source = "框选识字")
-                        },
-                        onDismiss = {
-                            rootContainer?.visibility = View.VISIBLE
-                            updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
-                        },
-                    )
-                } else {
-                    rootContainer?.visibility = View.VISIBLE
-                    updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
-                    Toast.makeText(this, "截屏失败，当前页面可能禁止截屏", Toast.LENGTH_SHORT).show()
-                }
+        captureStartJob = scope.launch {
+            val a11y = XiaomiPermissionHelper.screenCaptureServiceOrPrompt(this@FloatingTriggerService)
+            if (a11y == null) {
+                updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
+                return@launch
             }
-        }, 90L)
+
+            AppLogger.i(TAG, "Hiding floating button and capturing screen for region OCR.")
+            rootContainer?.visibility = View.INVISIBLE
+            delay(90L)
+            captureRegion(a11y)
+        }
+    }
+
+    private fun captureRegion(a11y: ScreenCaptureAccessibilityService) {
+        a11y.captureScreenToMemory { bitmap ->
+            if (rootContainer == null) {
+                bitmap?.recycle()
+                return@captureScreenToMemory
+            }
+            if (bitmap != null) {
+                regionOverlayController.show(
+                    bitmap = bitmap,
+                    onConfirmCrop = { cropped ->
+                        TtsPlaybackService.speakBitmap(this, cropped, source = "框选识字")
+                    },
+                    onDismiss = {
+                        rootContainer?.visibility = View.VISIBLE
+                        updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
+                    },
+                )
+            } else {
+                rootContainer?.visibility = View.VISIBLE
+                updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
+                Toast.makeText(this, "截屏失败，当前页面可能禁止截屏", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun requestClipboardReadAndSpeak() {
@@ -514,7 +528,7 @@ class FloatingTriggerService : Service() {
         val isActive = phase != PlaybackPhase.IDLE
 
         bubble.text = when (phase) {
-            PlaybackPhase.IDLE -> "读"
+            PlaybackPhase.IDLE -> if (tapToSelect) "框" else "读"
             PlaybackPhase.PREPARING -> "…"
             PlaybackPhase.SPEAKING -> "停"
             PlaybackPhase.PAUSED -> "停"

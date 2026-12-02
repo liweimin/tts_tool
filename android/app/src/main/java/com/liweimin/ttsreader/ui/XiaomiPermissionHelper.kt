@@ -9,7 +9,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.core.content.ContextCompat
+import com.liweimin.ttsreader.core.AppLogger
+import com.liweimin.ttsreader.service.ScreenCaptureAccessibilityService
 
 object XiaomiPermissionHelper {
 
@@ -29,18 +32,29 @@ object XiaomiPermissionHelper {
     }
 
     fun isAccessibilityServiceEnabled(context: Context): Boolean {
-        if (com.liweimin.ttsreader.service.ScreenCaptureAccessibilityService.isRunning()) {
-            return true
-        }
-        val expected = "${context.packageName}/${com.liweimin.ttsreader.service.ScreenCaptureAccessibilityService::class.java.name}"
+        val expected = ComponentName(context, ScreenCaptureAccessibilityService::class.java)
         val enabled = Settings.Secure.getString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
         ).orEmpty()
-        return enabled.split(':').any {
-            it.equals(expected, ignoreCase = true) ||
-                it.equals("${context.packageName}/.service.ScreenCaptureAccessibilityService", ignoreCase = true)
+        return enabled.split(':').any { ComponentName.unflattenFromString(it) == expected }
+    }
+
+    suspend fun screenCaptureServiceOrPrompt(context: Context): ScreenCaptureAccessibilityService? {
+        ScreenCaptureAccessibilityService.instance?.let { return it }
+        if (isAccessibilityServiceEnabled(context)) {
+            ScreenCaptureAccessibilityService.awaitConnection()?.let { return it }
         }
+
+        val enabled = isAccessibilityServiceEnabled(context)
+        AppLogger.w("ScreenCaptureA11y", "Screenshot unavailable: enabled=$enabled, connected=false.")
+        if (enabled) {
+            Toast.makeText(context, "无障碍已开启，服务暂未连接，请稍后再试", Toast.LENGTH_LONG).show()
+        } else {
+            Toast.makeText(context, "请在系统设置中开启本应用的无障碍服务", Toast.LENGTH_LONG).show()
+            openAccessibilitySettings(context)
+        }
+        return null
     }
 
     fun openAccessibilitySettings(context: Context) {
