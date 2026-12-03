@@ -1,42 +1,32 @@
 package com.liweimin.ttsreader.service
 
+import android.app.Activity
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import com.liweimin.ttsreader.BuildConfig
 import com.liweimin.ttsreader.R
 import com.liweimin.ttsreader.TtsReaderApp
 import com.liweimin.ttsreader.core.AppLogger
 import com.liweimin.ttsreader.core.SettingsRepository
-import com.liweimin.ttsreader.trigger.ClipboardReadActivity
+import com.liweimin.ttsreader.ui.EdgeHandleState
+import com.liweimin.ttsreader.ui.EdgeHandleView
 import com.liweimin.ttsreader.ui.MainActivity
-import com.liweimin.ttsreader.ui.XiaomiPermissionHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,35 +38,27 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
- * 贴边悬浮朗读球：
- * - 轻点一下：读取剪贴板开播（朗读中轻点即停）；
- * - 原地长按 0.36 秒（微震动）：自动藏球静默截屏 → 框选文字 → 松手后离线 OCR 朗读；
- * - 按住直接拖动：上下移位并自动吸边；
- * - 支持「待机半隐身贴边」，平时缩进边缘降低存在感，系统截屏时不突兀。
+ * 极简贴边小耳片服务（内置 MediaProjection 按需单帧截屏会话）：
+ * - 待机态（雾灰蓝微显）：轻点一下立刻藏起耳片截屏 → 全屏框选 → 松手即读；按住上下拖动平滑调高度；
+ * - 朗读态（极淡中性雾灰隐身）：全程贴边不弹出、零发光零动画，轻点原位立刻关闭朗读，再点重新框选；
+ * - 彻底免无障碍服务、免 10 秒倒计时、免通知栏按钮，用完直接关闭或划掉应用即零后台残留。
  */
 class FloatingTriggerService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var windowManager: WindowManager
     private lateinit var settingsRepository: SettingsRepository
     private lateinit var regionOverlayController: RegionOverlayController
 
-    private var rootContainer: FocusAwareLinearLayout? = null
-    private var mainBubble: TextView? = null
-    private var readNewButton: TextView? = null
+    private var screenCapturer: MediaProjectionScreenCapturer? = null
+    private var handleView: EdgeHandleView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
-
-    private var waitingForClipboardFocus = false
-    private var fallbackRunnable: Runnable? = null
-    private var captureStartJob: Job? = null
+    private var captureJob: Job? = null
 
     private var screenWidth = 1080
     private var screenHeight = 2400
     private var isOnRightEdge = true
-    private var halfHideEnabled = true
-    private var tapToSelect = false
 
     override fun onCreate() {
         super.onCreate()
@@ -95,33 +77,68 @@ class FloatingTriggerService : Service() {
         }
 
         if (!Settings.canDrawOverlays(this)) {
-            AppLogger.w(TAG, "Overlay permission missing, cannot start floating button.")
+            AppLogger.w(TAG, "Overlay permission missing, cannot start floating orb.")
             PlaybackStateStore.setFloatingRunning(false)
             stopSelf()
             return START_NOT_STICKY
         }
 
+        val resultCode = intent?.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, Activity.RESULT_CANCELED)
+            ?: Activity.RESULT_CANCELED
+        val projectionData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra(EXTRA_PROJECTION_DATA)
+        }
+
+        if (resultCode != Activity.RESULT_OK || projectionData == null) {
+            AppLogger.w(TAG, "Missing MediaProjection grant data, stopping floating orb.")
+            PlaybackStateStore.setFloatingRunning(false)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        // Android 14+ 强约束：必须在 getMediaProjection() 之前调用带 MEDIA_PROJECTION 类型的 startForeground
         startForegroundSafely()
 
-        if (rootContainer == null) {
+        screenCapturer?.release()
+        val capturer = MediaProjectionScreenCapturer(
+            context = applicationContext,
+            onSessionStopped = {
+                AppLogger.i(TAG, "Projection session ended, closing floating orb.")
+                stopSelf()
+            },
+        )
+        if (!capturer.start(resultCode, projectionData)) {
+            Toast.makeText(this, "启动截屏会话失败，请重试", Toast.LENGTH_SHORT).show()
+            PlaybackStateStore.setFloatingRunning(false)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        screenCapturer = capturer
+
+        if (handleView == null) {
             scope.launch {
                 val settings = settingsRepository.getCurrent()
                 isOnRightEdge = settings.floatingButtonOnRight
-                halfHideEnabled = settings.floatingHalfHide
-                tapToSelect = BuildConfig.PADDLE_OCR && settings.floatingTapToSelect
-                createFloatingOverlay(settings.floatingButtonYFraction, settings.floatingButtonOnRight)
+                createHandleOverlay(settings.floatingButtonYFraction, settings.floatingButtonOnRight)
                 PlaybackStateStore.setFloatingRunning(true)
                 observeStates()
             }
+        } else {
+            PlaybackStateStore.setFloatingRunning(true)
         }
-        return START_STICKY
+
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        cancelPendingFocusRead()
+        captureJob?.cancel()
         regionOverlayController.dismiss(recycleBitmap = true)
-        mainHandler.removeCallbacksAndMessages(null)
-        removeFloatingOverlay()
+        screenCapturer?.release()
+        screenCapturer = null
+        removeHandleOverlay()
         PlaybackStateStore.setFloatingRunning(false)
         scope.cancel()
         super.onDestroy()
@@ -134,30 +151,23 @@ class FloatingTriggerService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val stopIntent = PendingIntent.getService(
-            this,
-            201,
-            Intent(this, FloatingTriggerService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
 
         val notification: Notification = NotificationCompat.Builder(this, TtsReaderApp.CHANNEL_FLOATING)
             .setSmallIcon(R.drawable.ic_tile_read)
-            .setContentTitle("悬浮朗读按钮运行中")
-            .setContentText("长按框选屏幕文字")
+            .setContentTitle("贴边朗读耳片运行中")
+            .setContentText("轻点屏幕边缘小耳片框选即读，再点关闭")
             .setContentIntent(openAppIntent)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)
-            .addAction(0, "关闭悬浮球", stopIntent)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
             )
         } else {
             startForeground(NOTIFICATION_ID, notification)
@@ -167,71 +177,21 @@ class FloatingTriggerService : Service() {
     private fun observeStates() {
         scope.launch {
             PlaybackStateStore.uiState.collectLatest { state ->
-                updateBubbleAppearance(state.phase)
-            }
-        }
-        scope.launch {
-            settingsRepository.settingsFlow.collectLatest { settings ->
-                halfHideEnabled = settings.floatingHalfHide
-                tapToSelect = BuildConfig.PADDLE_OCR && settings.floatingTapToSelect
-                updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
+                updateHandleAppearance(state.phase)
             }
         }
     }
 
-    private fun createFloatingOverlay(yFraction: Float, onRight: Boolean) {
+    private fun createHandleOverlay(yFraction: Float, onRight: Boolean) {
         updateDisplayMetrics()
-        val bubbleSizePx = dp(46)
-        val smallBtnPx = dp(36)
 
-        val container = FocusAwareLinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            isFocusable = true
-            isFocusableInTouchMode = true
-            onFocusCallback = { hasFocus ->
-                if (hasFocus && waitingForClipboardFocus) {
-                    handleFocusedClipboardRead()
-                }
-            }
+        val view = EdgeHandleView(this).apply {
+            setDockedOnRight(onRight)
         }
-
-        val readNew = TextView(this).apply {
-            text = "新"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#DD1E3A5F"))
-                setStroke(dp(1), Color.parseColor("#884FC3F7"))
-            }
-            setOnClickListener {
-                requestClipboardReadAndSpeak()
-            }
-        }
-
-        val bubble = TextView(this).apply {
-            text = if (tapToSelect) "框" else "读"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            gravity = Gravity.CENTER
-            background = buildBubbleBackground(active = false)
-            alpha = if (halfHideEnabled) 0.44f else 0.68f
-        }
-
-        val smallParams = LinearLayout.LayoutParams(smallBtnPx, smallBtnPx).apply {
-            marginEnd = dp(6)
-        }
-        val bubbleParams = LinearLayout.LayoutParams(bubbleSizePx, bubbleSizePx)
-
-        container.addView(readNew, smallParams)
-        container.addView(bubble, bubbleParams)
 
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            view.hitboxWidthPx,
+            view.hitboxHeightPx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -239,56 +199,37 @@ class FloatingTriggerService : Service() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = computeEdgeX(bubbleSizePx, onRight, isIdle = true)
-            y = (screenHeight * yFraction).toInt().coerceIn(dp(80), screenHeight - dp(160))
+            x = computeEdgeX(view.hitboxWidthPx, onRight)
+            y = (screenHeight * yFraction).toInt().coerceIn(dp(72), screenHeight - dp(160))
         }
 
-        attachGestureTouchListener(bubble, params)
+        attachTouchListener(view, params)
 
         try {
-            windowManager.addView(container, params)
-            rootContainer = container
-            mainBubble = bubble
-            readNewButton = readNew
+            windowManager.addView(view, params)
+            handleView = view
             layoutParams = params
-            AppLogger.i(TAG, "Floating trigger overlay attached (halfHide=$halfHideEnabled).")
+            AppLogger.i(TAG, "Minimal edge handle attached (onRight=$onRight).")
         } catch (e: Exception) {
-            AppLogger.e(TAG, "Failed to attach floating overlay", e)
+            AppLogger.e(TAG, "Failed to attach minimal edge handle", e)
             stopSelf()
         }
     }
 
-    private fun computeEdgeX(viewWidth: Int, onRight: Boolean, isIdle: Boolean): Int {
-        return if (isIdle && halfHideEnabled) {
-            // 待机半隐身贴边：缩进屏幕边缘约 42%，存在感极低且仍易单指点中
-            val hideOffset = (viewWidth * 0.42f).toInt()
-            if (onRight) screenWidth - viewWidth + hideOffset else -hideOffset
-        } else {
-            if (onRight) screenWidth - viewWidth - dp(6) else dp(6)
-        }
+    private fun computeEdgeX(hitboxWidthPx: Int, onRight: Boolean): Int {
+        return if (onRight) screenWidth - hitboxWidthPx else 0
     }
 
-    private fun attachGestureTouchListener(
-        target: View,
-        params: WindowManager.LayoutParams,
-    ) {
+    private fun attachTouchListener(view: EdgeHandleView, params: WindowManager.LayoutParams) {
         var initialX = 0
         var initialY = 0
         var touchStartX = 0f
         var touchStartY = 0f
         var moved = false
-        var longPressTriggered = false
-        val touchSlop = dp(16)
+        val touchSlop = dp(10)
+        val crossEdgeThreshold = dp(40)
 
-        val longPressRunnable = Runnable {
-            if (!moved) {
-                longPressTriggered = true
-                performHapticTick()
-                captureScreenRegion()
-            }
-        }
-
-        target.setOnTouchListener { _, event ->
+        view.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     initialX = params.x
@@ -296,27 +237,26 @@ class FloatingTriggerService : Service() {
                     touchStartX = event.rawX
                     touchStartY = event.rawY
                     moved = false
-                    longPressTriggered = false
-                    mainHandler.removeCallbacks(longPressRunnable)
-                    mainHandler.postDelayed(longPressRunnable, LONG_PRESS_MS)
-                    // 触摸瞬间微微提亮，提供顺手反馈
-                    mainBubble?.alpha = 0.92f
+                    view.setHandlePressed(true)
                     true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    if (longPressTriggered) return@setOnTouchListener true
                     val dx = (event.rawX - touchStartX).toInt()
                     val dy = (event.rawY - touchStartY).toInt()
                     if (!moved && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                         moved = true
-                        mainHandler.removeCallbacks(longPressRunnable)
                     }
                     if (moved) {
-                        params.x = (initialX + dx).coerceIn(-dp(20), screenWidth - dp(26))
-                        params.y = (initialY + dy).coerceIn(dp(48), screenHeight - dp(100))
+                        // 垂直调整高度时默认贴边滑轨般平稳移动；明显横向拖离边缘时允许拖到对侧吸边
+                        params.x = if (abs(dx) >= crossEdgeThreshold) {
+                            (initialX + dx).coerceIn(0, screenWidth - view.hitboxWidthPx)
+                        } else {
+                            initialX
+                        }
+                        params.y = (initialY + dy).coerceIn(dp(48), screenHeight - dp(110))
                         try {
-                            windowManager.updateViewLayout(rootContainer, params)
+                            windowManager.updateViewLayout(view, params)
                         } catch (_: Exception) {
                         }
                     }
@@ -324,14 +264,11 @@ class FloatingTriggerService : Service() {
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    mainHandler.removeCallbacks(longPressRunnable)
-                    if (longPressTriggered) {
-                        return@setOnTouchListener true
-                    }
+                    view.setHandlePressed(false)
                     if (!moved && event.actionMasked == MotionEvent.ACTION_UP) {
-                        onMainBubbleClicked()
+                        onHandleTapped()
                     } else {
-                        snapToNearestEdge(params)
+                        snapToNearestEdge(view, params)
                     }
                     true
                 }
@@ -341,20 +278,14 @@ class FloatingTriggerService : Service() {
         }
     }
 
-    private fun snapToNearestEdge(params: WindowManager.LayoutParams) {
+    private fun snapToNearestEdge(view: EdgeHandleView, params: WindowManager.LayoutParams) {
         updateDisplayMetrics()
-        val isIdle = PlaybackStateStore.uiState.value.phase == PlaybackPhase.IDLE
-        val viewWidth = if (isIdle) dp(46) else dp(36 + 6 + 46)
-        val centerX = params.x + viewWidth / 2
+        val centerX = params.x + view.hitboxWidthPx / 2
         isOnRightEdge = centerX >= screenWidth / 2
-        params.x = computeEdgeX(viewWidth, isOnRightEdge, isIdle)
-        mainBubble?.alpha = when {
-            !isIdle -> 0.94f
-            halfHideEnabled -> 0.44f
-            else -> 0.65f
-        }
+        view.setDockedOnRight(isOnRightEdge)
+        params.x = computeEdgeX(view.hitboxWidthPx, isOnRightEdge)
         try {
-            windowManager.updateViewLayout(rootContainer, params)
+            windowManager.updateViewLayout(view, params)
         } catch (_: Exception) {
         }
         val yFraction = params.y.toFloat() / screenHeight.coerceAtLeast(1).toFloat()
@@ -363,230 +294,88 @@ class FloatingTriggerService : Service() {
         }
     }
 
-    private fun onMainBubbleClicked() {
-        val phase = PlaybackStateStore.uiState.value.phase
-        if (phase == PlaybackPhase.SPEAKING || phase == PlaybackPhase.PREPARING || phase == PlaybackPhase.PAUSED) {
-            TtsPlaybackService.stop(this)
-        } else if (tapToSelect) {
-            captureScreenRegion()
-        } else {
-            requestClipboardReadAndSpeak()
-        }
-    }
-
     /**
-     * 隐藏悬浮球并静默截屏，在全屏悬浮窗中框选文字，松手后自动朗读。
+     * 极简单点交互：
+     * - 正在识别或朗读中：轻点一下立刻关闭停止，回到微显待机态；
+     * - 待机态：轻点一下立刻藏起耳片截屏 → 全屏框选 → 松手自动识别朗读。
      */
-    private fun captureScreenRegion() {
-        if (rootContainer?.visibility != View.VISIBLE || regionOverlayController.isShowing() ||
-            captureStartJob?.isActive == true
-        ) return
-
-        captureStartJob = scope.launch {
-            val a11y = XiaomiPermissionHelper.screenCaptureServiceOrPrompt(this@FloatingTriggerService)
-            if (a11y == null) {
-                updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
-                return@launch
-            }
-
-            AppLogger.i(TAG, "Hiding floating button and capturing screen for region OCR.")
-            rootContainer?.visibility = View.INVISIBLE
-            delay(90L)
-            captureRegion(a11y)
+    private fun onHandleTapped() {
+        val phase = PlaybackStateStore.uiState.value.phase
+        if (phase != PlaybackPhase.IDLE) {
+            TtsPlaybackService.stop(this)
+            return
         }
+        startRegionCapture()
     }
 
-    private fun captureRegion(a11y: ScreenCaptureAccessibilityService) {
-        a11y.captureScreenToMemory { bitmap ->
-            if (rootContainer == null) {
-                bitmap?.recycle()
-                return@captureScreenToMemory
-            }
-            if (bitmap != null) {
-                regionOverlayController.show(
-                    bitmap = bitmap,
-                    onConfirmCrop = { cropped ->
-                        TtsPlaybackService.speakBitmap(this, cropped, source = "框选识字")
-                    },
-                    onDismiss = {
-                        rootContainer?.visibility = View.VISIBLE
-                        updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
-                    },
-                )
-            } else {
-                rootContainer?.visibility = View.VISIBLE
-                updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
-                Toast.makeText(this, "截屏失败，当前页面可能禁止截屏", Toast.LENGTH_SHORT).show()
-            }
+    private fun startRegionCapture() {
+        val view = handleView ?: return
+        val capturer = screenCapturer
+        if (view.visibility != View.VISIBLE || regionOverlayController.isShowing() || captureJob?.isActive == true) {
+            return
         }
-    }
-
-    private fun requestClipboardReadAndSpeak() {
-        val container = rootContainer
-        val params = layoutParams
-        if (container == null || params == null) {
-            launchFallbackClipboardActivity()
+        if (capturer == null || !capturer.isActive()) {
+            Toast.makeText(this, "截屏会话已失效，请重新打开应用开启朗读耳片", Toast.LENGTH_SHORT).show()
+            stopSelf()
             return
         }
 
-        cancelPendingFocusRead()
-        waitingForClipboardFocus = true
-        mainBubble?.apply {
-            text = "…"
-            background = buildBubbleBackground(active = true)
-            alpha = 0.94f
-        }
-        // 立刻完全弹出，不缩边
-        val width = container.width.takeIf { it > 0 } ?: dp(46)
-        params.x = computeEdgeX(width, isOnRightEdge, isIdle = false)
-
-        params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
-        try {
-            windowManager.updateViewLayout(container, params)
-            container.requestFocus()
-        } catch (e: Exception) {
-            AppLogger.w(TAG, "Direct focus update failed, falling back to transparent activity", e)
-            waitingForClipboardFocus = false
-            launchFallbackClipboardActivity()
-            return
-        }
-
-        val fallback = Runnable {
-            if (waitingForClipboardFocus) {
-                waitingForClipboardFocus = false
-                restoreNonFocusableFlag()
-                AppLogger.i(TAG, "Direct overlay focus timed out, using transparent clipboard activity fallback.")
-                launchFallbackClipboardActivity()
+        captureJob = scope.launch {
+            AppLogger.i(TAG, "Edge handle tapped: hiding handle and capturing single screen frame.")
+            view.visibility = View.INVISIBLE
+            delay(80L)
+            capturer.captureSingleFrame { bitmap ->
+                if (handleView == null) {
+                    bitmap?.recycle()
+                    return@captureSingleFrame
+                }
+                if (bitmap != null) {
+                    regionOverlayController.show(
+                        bitmap = bitmap,
+                        onConfirmCrop = { cropped ->
+                            TtsPlaybackService.speakBitmap(this@FloatingTriggerService, cropped, source = "框选朗读")
+                        },
+                        onDismiss = {
+                            handleView?.visibility = View.VISIBLE
+                            updateHandleAppearance(PlaybackStateStore.uiState.value.phase)
+                        },
+                    )
+                } else {
+                    handleView?.visibility = View.VISIBLE
+                    updateHandleAppearance(PlaybackStateStore.uiState.value.phase)
+                    Toast.makeText(this@FloatingTriggerService, "截屏失败，当前页面可能禁止截屏", Toast.LENGTH_SHORT).show()
+                }
             }
         }
-        fallbackRunnable = fallback
-        mainHandler.postDelayed(fallback, 100L)
     }
 
-    private fun handleFocusedClipboardRead() {
-        waitingForClipboardFocus = false
-        fallbackRunnable?.let { mainHandler.removeCallbacks(it) }
-        fallbackRunnable = null
-
-        val clipText = readClipboardTextSafe()
-        restoreNonFocusableFlag()
-
-        if (!clipText.isNullOrBlank()) {
-            AppLogger.i(TAG, "Read ${clipText.length} chars directly from clipboard via overlay focus.")
-            TtsPlaybackService.speak(this, clipText, source = "悬浮球剪贴板")
-        } else {
-            updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
-            Toast.makeText(this, "剪贴板里还没有文字，先复制一段话吧", Toast.LENGTH_SHORT).show()
+    private fun updateHandleAppearance(phase: PlaybackPhase) {
+        val view = handleView ?: return
+        val handleState = when (phase) {
+            PlaybackPhase.IDLE -> EdgeHandleState.IDLE
+            PlaybackPhase.PREPARING -> EdgeHandleState.PREPARING
+            PlaybackPhase.SPEAKING -> EdgeHandleState.SPEAKING
         }
-    }
+        view.setHandleState(handleState)
+        view.setDockedOnRight(isOnRightEdge)
 
-    private fun restoreNonFocusableFlag() {
-        val container = rootContainer ?: return
-        val params = layoutParams ?: return
-        params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-        try {
-            windowManager.updateViewLayout(container, params)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun cancelPendingFocusRead() {
-        waitingForClipboardFocus = false
-        fallbackRunnable?.let { mainHandler.removeCallbacks(it) }
-        fallbackRunnable = null
-        restoreNonFocusableFlag()
-    }
-
-    private fun readClipboardTextSafe(): String? {
-        return try {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = cm.primaryClip ?: return null
-            if (clip.itemCount == 0) return null
-            clip.getItemAt(0).coerceToText(this)?.toString()?.trim()
-        } catch (e: Exception) {
-            AppLogger.w(TAG, "Failed reading clipboard", e)
-            null
-        }
-    }
-
-    private fun launchFallbackClipboardActivity() {
-        try {
-            val intent = Intent(this, ClipboardReadActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-            }
-            startActivity(intent)
-        } catch (e: Exception) {
-            AppLogger.w(TAG, "Fallback ClipboardReadActivity blocked by system", e)
-            updateBubbleAppearance(PlaybackStateStore.uiState.value.phase)
-            Toast.makeText(this, "读取剪贴板受限，请在小米设置中开启「后台弹出界面」", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun updateBubbleAppearance(phase: PlaybackPhase) {
-        val bubble = mainBubble ?: return
-        val readNew = readNewButton ?: return
-        val isActive = phase != PlaybackPhase.IDLE
-
-        bubble.text = when (phase) {
-            PlaybackPhase.IDLE -> if (tapToSelect) "框" else "读"
-            PlaybackPhase.PREPARING -> "…"
-            PlaybackPhase.SPEAKING -> "停"
-            PlaybackPhase.PAUSED -> "停"
-        }
-        bubble.background = buildBubbleBackground(active = isActive)
-        bubble.alpha = when {
-            isActive -> 0.94f
-            halfHideEnabled -> 0.44f
-            else -> 0.65f
-        }
-        readNew.visibility = if (isActive) View.VISIBLE else View.GONE
-
+        // 待机与朗读全程安静贴边不弹出，不抢视线
         val params = layoutParams
         if (params != null) {
-            val expectedWidth = if (isActive) dp(36 + 6 + 46) else dp(46)
-            params.x = computeEdgeX(expectedWidth, isOnRightEdge, isIdle = !isActive)
+            params.x = computeEdgeX(view.hitboxWidthPx, isOnRightEdge)
             try {
-                windowManager.updateViewLayout(rootContainer, params)
+                windowManager.updateViewLayout(view, params)
             } catch (_: Exception) {
             }
         }
     }
 
-    private fun performHapticTick() {
-        try {
-            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                vm?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-            }
-            vibrator?.vibrate(VibrationEffect.createOneShot(35L, VibrationEffect.DEFAULT_AMPLITUDE))
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun buildBubbleBackground(active: Boolean): GradientDrawable {
-        return GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            if (active) {
-                setColor(Color.parseColor("#EE0288D1"))
-                setStroke(dp(2), Color.parseColor("#FFB3E5FC"))
-            } else {
-                setColor(Color.parseColor("#CC162438"))
-                setStroke(dp(1), Color.parseColor("#994FC3F7"))
-            }
-        }
-    }
-
-    private fun removeFloatingOverlay() {
-        val container = rootContainer ?: return
-        rootContainer = null
-        mainBubble = null
-        readNewButton = null
+    private fun removeHandleOverlay() {
+        val view = handleView ?: return
+        handleView = null
         layoutParams = null
         try {
-            windowManager.removeView(container)
+            windowManager.removeView(view)
         } catch (_: Exception) {
         }
     }
@@ -605,24 +394,20 @@ class FloatingTriggerService : Service() {
         ).toInt()
     }
 
-    private class FocusAwareLinearLayout(context: Context) : LinearLayout(context) {
-        var onFocusCallback: ((Boolean) -> Unit)? = null
-
-        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-            super.onWindowFocusChanged(hasWindowFocus)
-            onFocusCallback?.invoke(hasWindowFocus)
-        }
-    }
-
     companion object {
-        private const val TAG = "FloatingTrigger"
+        private const val TAG = "EdgeHandle"
         private const val NOTIFICATION_ID = 2002
-        private const val LONG_PRESS_MS = 360L
         const val ACTION_START = "com.liweimin.ttsreader.action.FLOATING_START"
         const val ACTION_STOP = "com.liweimin.ttsreader.action.FLOATING_STOP"
+        const val EXTRA_PROJECTION_RESULT_CODE = "extra_projection_result_code"
+        const val EXTRA_PROJECTION_DATA = "extra_projection_data"
 
-        fun start(context: Context) {
-            val intent = Intent(context, FloatingTriggerService::class.java).setAction(ACTION_START)
+        fun start(context: Context, resultCode: Int, projectionData: Intent) {
+            val intent = Intent(context, FloatingTriggerService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_PROJECTION_RESULT_CODE, resultCode)
+                putExtra(EXTRA_PROJECTION_DATA, projectionData)
+            }
             ContextCompat.startForegroundService(context, intent)
         }
 

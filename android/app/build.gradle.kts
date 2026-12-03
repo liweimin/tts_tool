@@ -14,11 +14,7 @@ val releaseKeystorePath = System.getenv("TTS_KEYSTORE_PATH")
 val releaseKeystorePassword = System.getenv("TTS_KEYSTORE_PASSWORD")
 val releaseKeyAlias = System.getenv("TTS_KEY_ALIAS")
 val releaseKeyPassword = System.getenv("TTS_KEY_PASSWORD")
-val ocrEngine = providers.gradleProperty("ocrEngine").orElse("paddle").get()
-require(ocrEngine in setOf("mlkit", "paddle")) { "ocrEngine must be mlkit or paddle" }
-val usePaddle = ocrEngine == "paddle"
-val versionCodeProp = (project.findProperty("appVersionCode") as String?)?.toIntOrNull()
-    ?: if (usePaddle) 5 else 3
+val versionCodeProp = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 7
 val paddleAssets = layout.buildDirectory.dir("generated/paddleAssets")
 
 android {
@@ -26,19 +22,13 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = if (usePaddle) "com.liweimin.ttsreader.paddle" else "com.liweimin.ttsreader"
+        applicationId = "com.liweimin.ttsreader.paddle"
         minSdk = 26
         targetSdk = 35
         versionCode = versionCodeProp
-        versionName = if (usePaddle) "0.2.3-paddle" else "0.2.1"
-        buildConfigField("boolean", "PADDLE_OCR", usePaddle.toString())
-        manifestPlaceholders["ttsAppLabel"] = if (usePaddle) "@string/app_name_paddle" else "@string/app_name"
-        manifestPlaceholders["ttsAccessibilityLabel"] =
-            if (usePaddle) "@string/paddle_accessibility_label" else "@string/accessibility_service_label"
-        manifestPlaceholders["ttsAccessibilityConfig"] =
-            if (usePaddle) "@xml/accessibility_service_paddle_config" else "@xml/accessibility_service_config"
-        manifestPlaceholders["ttsOcrTileLabel"] =
-            if (usePaddle) "@string/paddle_tile_region_ocr" else "@string/tile_region_ocr"
+        versionName = "0.3.1-paddle"
+        buildConfigField("boolean", "PADDLE_OCR", "true")
+        manifestPlaceholders["ttsAppLabel"] = "@string/app_name_paddle"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -56,14 +46,12 @@ android {
     }
 
     sourceSets.getByName("main") {
-        java.srcDir("src/$ocrEngine/java")
-        if (usePaddle) {
-            res.srcDir("src/paddle/res")
-            assets.srcDir("src/paddle/assets")
-            assets.srcDir(paddleAssets)
-        }
+        java.srcDir("src/paddle/java")
+        res.srcDir("src/paddle/res")
+        assets.srcDir("src/paddle/assets")
+        assets.srcDir(paddleAssets)
     }
-    if (usePaddle) sourceSets.getByName("test").java.srcDir("src/testPaddle/java")
+    sourceSets.getByName("test").java.srcDir("src/testPaddle/java")
 
     signingConfigs {
         if (
@@ -123,7 +111,8 @@ android {
     }
 }
 
-if (usePaddle) {
+// 下载并校验上游 PP-OCRv5_mobile 模型（仅在首次构建或缓存缺失时触发）
+run {
     data class Asset(
         val fileName: String,
         val cacheName: String,
@@ -235,13 +224,9 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
-    if (usePaddle) {
-        val localRuntime = providers.gradleProperty("paddleRuntimeAar").orNull
-        if (localRuntime != null) implementation(files(localRuntime))
-        else implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
-    } else {
-        implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
-    }
+    val localRuntime = providers.gradleProperty("paddleRuntimeAar").orNull
+    if (localRuntime != null) implementation(files(localRuntime))
+    else implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
 
     testImplementation("junit:junit:4.13.2")
 }

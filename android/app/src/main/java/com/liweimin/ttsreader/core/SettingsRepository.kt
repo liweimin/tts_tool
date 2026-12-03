@@ -74,16 +74,11 @@ object VoiceCatalog {
 data class UserSettings(
     val engine: TtsEngineType = TtsEngineType.EDGE,
     val edgeVoice: String = "zh-CN-XiaoxiaoNeural",
-    val speechRate: Float = 1.05f, // 0.6f ~ 2.0f
-    val speechVolume: Float = 0.90f, // 0.1f ~ 1.0f independent gain
+    val speechRate: Float = 1.05f,
+    val speechVolume: Float = 0.90f,
     val audioFocusMode: AudioFocusMode = AudioFocusMode.MIX,
     val enableAutoTranslation: Boolean = true,
-    val enableMarkdownClean: Boolean = true,
-    val skipCodeBlocks: Boolean = true,
     val maxChars: Int = 12000,
-    val floatingButtonEnabled: Boolean = false,
-    val floatingHalfHide: Boolean = true,
-    val floatingTapToSelect: Boolean = false,
     val floatingButtonYFraction: Float = 0.42f,
     val floatingButtonOnRight: Boolean = true,
 )
@@ -97,12 +92,7 @@ class SettingsRepository(private val context: Context) {
         val SPEECH_VOLUME = floatPreferencesKey("speech_volume")
         val AUDIO_FOCUS_MODE = stringPreferencesKey("audio_focus_mode")
         val AUTO_TRANSLATION = booleanPreferencesKey("enable_auto_translation")
-        val MARKDOWN_CLEAN = booleanPreferencesKey("enable_markdown_clean")
-        val SKIP_CODE_BLOCKS = booleanPreferencesKey("skip_code_blocks")
         val MAX_CHARS = intPreferencesKey("max_chars")
-        val FLOATING_ENABLED = booleanPreferencesKey("floating_enabled")
-        val FLOATING_HALF_HIDE = booleanPreferencesKey("floating_half_hide")
-        val FLOATING_TAP_TO_SELECT = booleanPreferencesKey("floating_tap_to_select")
         val FLOATING_Y_FRACTION = floatPreferencesKey("floating_y_fraction")
         val FLOATING_ON_RIGHT = booleanPreferencesKey("floating_on_right")
     }
@@ -137,26 +127,6 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.AUTO_TRANSLATION] = enabled }
     }
 
-    suspend fun updateMarkdownClean(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.MARKDOWN_CLEAN] = enabled }
-    }
-
-    suspend fun updateSkipCodeBlocks(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.SKIP_CODE_BLOCKS] = enabled }
-    }
-
-    suspend fun updateFloatingButtonEnabled(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.FLOATING_ENABLED] = enabled }
-    }
-
-    suspend fun updateFloatingHalfHide(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.FLOATING_HALF_HIDE] = enabled }
-    }
-
-    suspend fun updateFloatingTapToSelect(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.FLOATING_TAP_TO_SELECT] = enabled }
-    }
-
     suspend fun updateFloatingPosition(yFraction: Float, onRight: Boolean) {
         context.dataStore.edit {
             it[Keys.FLOATING_Y_FRACTION] = yFraction.coerceIn(0.12f, 0.85f)
@@ -172,12 +142,7 @@ class SettingsRepository(private val context: Context) {
             speechVolume = (prefs[Keys.SPEECH_VOLUME] ?: 0.90f).coerceIn(0.1f, 1.0f),
             audioFocusMode = AudioFocusMode.fromKey(prefs[Keys.AUDIO_FOCUS_MODE]),
             enableAutoTranslation = prefs[Keys.AUTO_TRANSLATION] ?: true,
-            enableMarkdownClean = prefs[Keys.MARKDOWN_CLEAN] ?: true,
-            skipCodeBlocks = prefs[Keys.SKIP_CODE_BLOCKS] ?: true,
             maxChars = (prefs[Keys.MAX_CHARS] ?: 12000).coerceIn(500, 30000),
-            floatingButtonEnabled = prefs[Keys.FLOATING_ENABLED] ?: false,
-            floatingHalfHide = prefs[Keys.FLOATING_HALF_HIDE] ?: true,
-            floatingTapToSelect = prefs[Keys.FLOATING_TAP_TO_SELECT] ?: false,
             floatingButtonYFraction = (prefs[Keys.FLOATING_Y_FRACTION] ?: 0.42f).coerceIn(0.12f, 0.85f),
             floatingButtonOnRight = prefs[Keys.FLOATING_ON_RIGHT] ?: true,
         )

@@ -2,20 +2,10 @@ package com.liweimin.ttsreader.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CoreLogicTest {
-    @Test
-    fun selectedTextUsesOnlyTheCurrentUnicodeRange() {
-        assertEquals("😀", selectedTextInRange("甲😀乙", 3, 1))
-        assertNull(selectedTextInRange("甲😀乙", 2, 3))
-        assertNull(selectedTextInRange("甲😀乙", -1, 3))
-        assertNull(selectedTextInRange("甲😀乙", 3, 3))
-        assertNull(selectedTextInRange("甲 乙", 1, 2))
-    }
-
     @Test
     fun screenOcrJoinsWrappedChineseAndEnglishWithinParagraphs() {
         val blocks = listOf(
