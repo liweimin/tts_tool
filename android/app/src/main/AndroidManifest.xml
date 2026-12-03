@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
@@ -36,17 +37,30 @@
             </intent-filter>
         </activity>
 
+        <!-- 锁屏后轻点贴边耳片时原地拉起 1 秒屏幕共享续期窗（独立透明任务，不切回主界面） -->
+        <activity
+            android:name=".ui.ProjectionRenewActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@style/Theme.TTSReader.Translucent" />
+
         <!-- 后台语音合成与混音播放前台服务 -->
         <service
             android:name=".service.TtsPlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 
-        <!-- 单颗悬浮光彩呼吸球 + MediaProjection 按需单帧截屏会话服务 -->
+        <!-- 极简贴边小耳片 + MediaProjection 按需单帧截屏会话服务（锁屏后降级为 specialUse 保活耳片） -->
         <service
             android:name=".service.FloatingTriggerService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaProjection|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Persistent minimal screen-edge floating handle for on-demand OCR text-to-speech" />
+        </service>
 
     </application>
 </manifest>

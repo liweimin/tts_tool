@@ -54,17 +54,18 @@
 
 ---
 
-# 二、Android 客户端交接说明（v0.3.1-paddle）
+# 二、Android 客户端交接说明（v0.3.2-paddle）
 
 ## 1. 当前版本与定位
-- 版本：**AI朗读 Paddle `0.3.1-paddle`**（`versionCode = 7`，应用 ID `com.liweimin.ttsreader.paddle`，纯 ARM64 Release 包约 `46.23 MiB`）。
-- 产品定位：**极简单功能**——只做「贴边小耳片轻点截屏 → 全屏框选 → PP-OCRv5 离线高精度识字 → 松手自动朗读 → 轻点即停」，支持与音乐软件同时混音播放。
+- 版本：**AI朗读 Paddle `0.3.2-paddle`**（`versionCode = 8`，应用 ID `com.liweimin.ttsreader.paddle`，纯 ARM64 Release 包约 `46.23 MiB`）。
+- 产品定位：**极简单功能**——只做「贴边小耳片轻点截屏 → 全屏框选 → PP-OCRv5 离线高精度识字 → 松手自动朗读 → 轻点即停」，支持与音乐软件同时混音播放，以及锁屏后保留耳片、主动点击原地 1 秒续期。
 - 已移除所有不稳定或冗余入口：无障碍服务、划词菜单、剪贴板朗读、系统分享接收、下拉磁贴、首页朗读历史、旧版 ML Kit 识别源码。
 
 ## 2. 核心文件结构（`android/app/src/`）
 - `service/MediaProjectionScreenCapturer.kt`：按次会话 `MediaProjection` 截屏管理器；空闲时主动 `virtualDisplay.surface = null`（0 帧渲染、极低耗电），仅轻点瞬间接通 `ImageReader` 抓取单帧后立即断开。
 - `ui/EdgeHandleView.kt`：零发光、零动画贴边小耳片（视觉探出 `12dp × 52dp`，触控热区 `24dp × 60dp`）；待机雾灰蓝微显、朗读自动淡化隐身；接入 `systemGestureExclusionRects` 避免小米右滑返回误触。
-- `service/FloatingTriggerService.kt`：`FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION` 前台服务，托管耳片拖拽/吸边/点击逻辑、截屏会话与全屏框选遮罩。
+- `ui/ProjectionRenewActivity.kt`：独立透明任务（`singleInstance` + `taskAffinity=""`）中转授权页；锁屏导致会话断开后，仅在用户主动轻点耳片时于当前应用原地弹出 1 秒确认窗，确认后自动进入框选而不拉起 `MainActivity`。
+- `service/FloatingTriggerService.kt`：`mediaProjection|specialUse` 双类型前台服务；会话断开时降级为 `SPECIAL_USE` 保活耳片不被 60 秒回收，同时托管耳片拖拽/吸边/点击逻辑、截屏会话与全屏框选遮罩。
 - `service/RegionOverlayController.kt` & `ui/RegionSelectionLayout.kt`：全屏框选遮罩与裁剪，松手直交 OCR。
 - `paddle/java/.../ImageOcrHelper.kt` & `PaddleOcrPostProcessor.kt` & `core/OcrTextFormatter.kt`：ONNX Runtime 运行 `PP-OCRv5_mobile` 检测与识别模型（构建期自动下载、SHA-256 校验并为 `rec.onnx` 注入 ArgMax 输出节点）。
 - `service/TtsPlaybackService.kt` & `core/AudioPlaybackManager.kt` & `core/EdgeTtsClient.kt` & `core/TextTranslator.kt`：Edge-TTS 合成 + 本地离线 TTS 降级 + `AudioFocusMode.MIX` 混音与独立音量 + 中英智能翻译。

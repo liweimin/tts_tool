@@ -1,4 +1,4 @@
-# AI朗读 Paddle（Android 0.3.1）
+# AI朗读 Paddle（Android 0.3.2）
 
 面向手机场景（特别是小米手机 + 边听音乐边朗读 ChatGPT / Gemini / 微信 / 小红书内容）打造的极简原生安卓客户端。
 
@@ -7,6 +7,7 @@
 - **彻底告别无障碍服务与 10 秒倒计时**：改用按次会话的 `MediaProjection` 录屏截屏，只需一次性开启**悬浮窗权限**（无需无障碍、无需通知权限、无需后台常驻白名单）。
   - 每次打开 App 点 **「开启朗读耳片」**，在系统弹窗点一下 **「开始」**（约 1 秒）即启用并自动退回桌面；
   - 开启期间**连续无限次框选零二次弹窗**，且空闲时自动断开 `VirtualDisplay` 渲染 Surface，几乎零额外耗电；
+  - **锁屏保留耳片 + 原地续期**：Android 15 锁屏切断屏幕共享后，耳片降级为极轻量待机态安静留在边缘（不自动弹窗），解锁后在微信/ChatGPT 主动轻点耳片即可原地弹 1 秒「开始」窗并自动进入框选；
   - 用完点「关闭朗读耳片」或直接上滑划掉应用即可彻底退出，下次想用随时 1 秒再开。
 - **零干扰贴边小耳片（反向存在感设计）**：
   - 全程缩贴在屏幕边缘（仅探出 `12dp × 52dp`，零发光、零呼吸动画、绝不弹出挡字），内置系统边缘返回手势豁免（`systemGestureExclusionRects`），并支持按住上下拖动调高度或拖到左侧贴边。
@@ -29,7 +30,7 @@
 
 ## 构建 Paddle 版
 
-默认应用 ID 为 `com.liweimin.ttsreader.paddle`（`versionCode = 7`，`versionName = 0.3.1-paddle`）。使用 JDK 17、Gradle 8.9 和 Android SDK 35，在 `android/` 下运行。
+默认应用 ID 为 `com.liweimin.ttsreader.paddle`（`versionCode = 8`，`versionName = 0.3.2-paddle`）。使用 JDK 17、Gradle 8.9 和 Android SDK 35，在 `android/` 下运行。
 
 ```text
 gradle testDebugUnitTest assembleRelease -PabiFilter=arm64 --no-daemon

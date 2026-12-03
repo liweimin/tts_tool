@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [Android 0.3.2-paddle] - 2026-12-03
+
+### Added & Improved
+- **锁屏保留耳片 + 原地 1 秒无缝续期**：当 Android 15 / 澎湃 OS 锁屏自动终止 `MediaProjection` 时，`FloatingTriggerService` 撤掉录屏前台态并平滑降级为 `SPECIAL_USE` 前台保活（避免系统 60 秒 app-idle 回收，同时顶栏「屏幕共享中」黑条正常消失且解锁零弹窗）。
+- **透明中转授权页（`ProjectionRenewActivity`）**：锁屏后用户主动轻点贴边小耳片时，直接在微信 / ChatGPT 等当前应用上方弹出 1 秒系统「开始」窗（不拉起主界面），确认后自动无缝进入框选。
+- **小米适配设置**：设置页「权限与小米适配」新增「后台弹出界面（锁屏后原地续期）」一键跳转入口。
+
 ## [Android 0.3.1-paddle] - 2026-12-03
 
 ### Changed

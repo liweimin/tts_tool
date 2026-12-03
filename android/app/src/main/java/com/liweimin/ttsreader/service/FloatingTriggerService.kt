@@ -27,6 +27,7 @@ import com.liweimin.ttsreader.core.SettingsRepository
 import com.liweimin.ttsreader.ui.EdgeHandleState
 import com.liweimin.ttsreader.ui.EdgeHandleView
 import com.liweimin.ttsreader.ui.MainActivity
+import com.liweimin.ttsreader.ui.ProjectionRenewActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,13 +72,14 @@ class FloatingTriggerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val action = intent?.action
+        if (action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
         }
 
         if (!Settings.canDrawOverlays(this)) {
-            AppLogger.w(TAG, "Overlay permission missing, cannot start floating orb.")
+            AppLogger.w(TAG, "Overlay permission missing, cannot start edge handle.")
             PlaybackStateStore.setFloatingRunning(false)
             stopSelf()
             return START_NOT_STICKY
@@ -93,9 +95,12 @@ class FloatingTriggerService : Service() {
         }
 
         if (resultCode != Activity.RESULT_OK || projectionData == null) {
-            AppLogger.w(TAG, "Missing MediaProjection grant data, stopping floating orb.")
-            PlaybackStateStore.setFloatingRunning(false)
-            stopSelf()
+            AppLogger.w(TAG, "Missing MediaProjection grant data, keeping existing handle state.")
+            clearRenewInProgress()
+            if (handleView == null) {
+                PlaybackStateStore.setFloatingRunning(false)
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
 
@@ -106,18 +111,27 @@ class FloatingTriggerService : Service() {
         val capturer = MediaProjectionScreenCapturer(
             context = applicationContext,
             onSessionStopped = {
-                AppLogger.i(TAG, "Projection session ended, closing floating orb.")
-                stopSelf()
+                // Android 15+ 锁屏时系统会自动终止 MediaProjection；此时只释放会话并撤掉录屏前台态，
+                // 安静保留贴边耳片不弹窗，等用户解锁后主动轻点耳片再原地 1 秒续期。
+                AppLogger.i(TAG, "Projection session ended (e.g. screen lock); keeping edge handle docked for tap-to-renew.")
+                screenCapturer = null
+                stopProjectionForegroundOnly()
             },
         )
         if (!capturer.start(resultCode, projectionData)) {
+            clearRenewInProgress()
+            stopProjectionForegroundOnly()
             Toast.makeText(this, "启动截屏会话失败，请重试", Toast.LENGTH_SHORT).show()
-            PlaybackStateStore.setFloatingRunning(false)
-            stopSelf()
+            if (handleView == null) {
+                PlaybackStateStore.setFloatingRunning(false)
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
         screenCapturer = capturer
+        clearRenewInProgress()
 
+        val shouldAutoCapture = action == ACTION_RENEW_AND_CAPTURE
         if (handleView == null) {
             scope.launch {
                 val settings = settingsRepository.getCurrent()
@@ -125,9 +139,15 @@ class FloatingTriggerService : Service() {
                 createHandleOverlay(settings.floatingButtonYFraction, settings.floatingButtonOnRight)
                 PlaybackStateStore.setFloatingRunning(true)
                 observeStates()
+                if (shouldAutoCapture) {
+                    scheduleCaptureAfterRenewal()
+                }
             }
         } else {
             PlaybackStateStore.setFloatingRunning(true)
+            if (shouldAutoCapture) {
+                scheduleCaptureAfterRenewal()
+            }
         }
 
         return START_NOT_STICKY
@@ -145,6 +165,60 @@ class FloatingTriggerService : Service() {
     }
 
     private fun startForegroundSafely() {
+        val notification = buildForegroundNotification(
+            title = "贴边朗读耳片运行中",
+            text = "轻点屏幕边缘小耳片框选即读，再点关闭",
+        )
+
+        val fgsType = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+
+            else -> 0
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    /**
+     * 当锁屏导致 MediaProjection 被系统回收时，撤掉 MEDIA_PROJECTION 前台类型（让系统顶栏黑条立刻消失），
+     * 同时降级为极轻量的 SPECIAL_USE 前台服务，防止 Android 在 60 秒后以 app idle 自动回收耳片。
+     */
+    private fun stopProjectionForegroundOnly() {
+        val standbyNotification = buildForegroundNotification(
+            title = "贴边朗读耳片待机中",
+            text = "轻点屏幕边缘小耳片即可重新开启框选朗读",
+        )
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    standbyNotification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, standbyNotification, 0)
+            } else {
+                startForeground(NOTIFICATION_ID, standbyNotification)
+            }
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "Failed downgrading foreground service to standby; stopping foreground only: ${e.message}")
+            try {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun buildForegroundNotification(title: String, text: String): Notification {
         val openAppIntent = PendingIntent.getActivity(
             this,
             200,
@@ -152,26 +226,22 @@ class FloatingTriggerService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val notification: Notification = NotificationCompat.Builder(this, TtsReaderApp.CHANNEL_FLOATING)
+        return NotificationCompat.Builder(this, TtsReaderApp.CHANNEL_FLOATING)
             .setSmallIcon(R.drawable.ic_tile_read)
-            .setContentTitle("贴边朗读耳片运行中")
-            .setContentText("轻点屏幕边缘小耳片框选即读，再点关闭")
+            .setContentTitle(title)
+            .setContentText(text)
             .setContentIntent(openAppIntent)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .build()
+    }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+    private fun scheduleCaptureAfterRenewal() {
+        captureJob?.cancel()
+        captureJob = null
+        // 等待系统「开始」确认弹窗淡出，确保抓取的是干净的微信/ChatGPT 页面
+        startRegionCapture(initialDelayMs = 280L)
     }
 
     private fun observeStates() {
@@ -308,19 +378,21 @@ class FloatingTriggerService : Service() {
         startRegionCapture()
     }
 
-    private fun startRegionCapture() {
+    private fun startRegionCapture(initialDelayMs: Long = 0L) {
         val view = handleView ?: return
         val capturer = screenCapturer
         if (view.visibility != View.VISIBLE || regionOverlayController.isShowing() || captureJob?.isActive == true) {
             return
         }
         if (capturer == null || !capturer.isActive()) {
-            Toast.makeText(this, "截屏会话已失效，请重新打开应用开启朗读耳片", Toast.LENGTH_SHORT).show()
-            stopSelf()
+            requestInPlaceProjectionRenewal()
             return
         }
 
         captureJob = scope.launch {
+            if (initialDelayMs > 0L) {
+                delay(initialDelayMs)
+            }
             AppLogger.i(TAG, "Edge handle tapped: hiding handle and capturing single screen frame.")
             view.visibility = View.INVISIBLE
             delay(80L)
@@ -346,6 +418,23 @@ class FloatingTriggerService : Service() {
                     Toast.makeText(this@FloatingTriggerService, "截屏失败，当前页面可能禁止截屏", Toast.LENGTH_SHORT).show()
                 }
             }
+        }
+    }
+
+    private fun requestInPlaceProjectionRenewal() {
+        val now = System.currentTimeMillis()
+        if (renewInProgress && now - renewLaunchedAtMs < 3500L) {
+            return
+        }
+        renewInProgress = true
+        renewLaunchedAtMs = now
+        AppLogger.i(TAG, "MediaProjection inactive (e.g. after screen lock); launching in-place renewal dialog.")
+        try {
+            startActivity(ProjectionRenewActivity.createIntent(this))
+        } catch (e: Exception) {
+            clearRenewInProgress()
+            AppLogger.e(TAG, "Failed to launch in-place renewal activity", e)
+            Toast.makeText(this, "无法弹出授权窗，请在设置开启「后台弹出界面」或打开应用开启", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -398,9 +487,20 @@ class FloatingTriggerService : Service() {
         private const val TAG = "EdgeHandle"
         private const val NOTIFICATION_ID = 2002
         const val ACTION_START = "com.liweimin.ttsreader.action.FLOATING_START"
+        const val ACTION_RENEW_AND_CAPTURE = "com.liweimin.ttsreader.action.FLOATING_RENEW_AND_CAPTURE"
         const val ACTION_STOP = "com.liweimin.ttsreader.action.FLOATING_STOP"
         const val EXTRA_PROJECTION_RESULT_CODE = "extra_projection_result_code"
         const val EXTRA_PROJECTION_DATA = "extra_projection_data"
+
+        @Volatile
+        private var renewInProgress: Boolean = false
+
+        @Volatile
+        private var renewLaunchedAtMs: Long = 0L
+
+        fun clearRenewInProgress() {
+            renewInProgress = false
+        }
 
         fun start(context: Context, resultCode: Int, projectionData: Intent) {
             val intent = Intent(context, FloatingTriggerService::class.java).apply {
@@ -411,7 +511,17 @@ class FloatingTriggerService : Service() {
             ContextCompat.startForegroundService(context, intent)
         }
 
+        fun renewAndCapture(context: Context, resultCode: Int, projectionData: Intent) {
+            val intent = Intent(context, FloatingTriggerService::class.java).apply {
+                action = ACTION_RENEW_AND_CAPTURE
+                putExtra(EXTRA_PROJECTION_RESULT_CODE, resultCode)
+                putExtra(EXTRA_PROJECTION_DATA, projectionData)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
         fun stop(context: Context) {
+            clearRenewInProgress()
             val intent = Intent(context, FloatingTriggerService::class.java).setAction(ACTION_STOP)
             context.startService(intent)
         }

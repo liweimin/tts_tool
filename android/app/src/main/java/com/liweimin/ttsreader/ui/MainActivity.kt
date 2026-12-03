@@ -673,7 +673,7 @@ private fun SettingsTab(
             )
         }
 
-        // 4. 极简权限状态（仅需悬浮窗）
+        // 4. 极简权限状态与小米适配
         SettingsSectionCard(title = "权限与小米适配") {
             PermissionCheckRow(
                 title = "悬浮窗权限（唯一必需权限）",
@@ -681,6 +681,32 @@ private fun SettingsTab(
                 granted = hasOverlay,
                 onFix = { XiaomiPermissionHelper.openOverlaySettings(context) },
             )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "后台弹出界面（锁屏后原地续期）",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "锁屏后耳片会继续留在边缘；小米手机开启此权限后，解锁轻点耳片即可在微信/ChatGPT 原地弹出 1 秒确认窗",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                FilledTonalButton(
+                    onClick = { XiaomiPermissionHelper.openBackgroundPopupSettings(context) },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    Text("去设置", fontSize = 12.sp)
+                }
+            }
             Spacer(Modifier.height(4.dp))
             Text(
                 text = "• 微信截屏模糊：在小米「设置」搜索并关闭「屏幕共享防护」（电诈防护）即可恢复清晰。",
