@@ -115,4 +115,102 @@ class CoreLogicTest {
         assertTrue(chunks.size >= 2)
         assertEquals("第一句话很简短，应该最先被切出来立刻发声。", chunks.first())
     }
+
+    @Test
+    fun textChunkerOffsetsMatchOriginalTextExactly() {
+        val sample = "  第一句，测试偏移。  第二句继续测试，确保每个分片都能精准回溯到原文坐标。第三句收尾！  "
+        val chunks = TextChunker.splitWithOffsets(sample, firstChunkTarget = 12, nextChunkTarget = 24)
+        assertTrue(chunks.size >= 2)
+        for (chunk in chunks) {
+            assertEquals(chunk.text, sample.substring(chunk.startOffset, chunk.endOffset))
+        }
+    }
+
+    @Test
+    fun ocrFormatterWithBoxesSplitsWrappedClauseIntoTwoLineRects() {
+        val lines = listOf(
+            OcrTextFormatter.Line("今天天气真好，我们去", 100..130, 50..550),
+            OcrTextFormatter.Line("公园散步吧，顺便买咖啡。", 145..175, 50..650),
+        )
+        val doc = OcrTextFormatter.joinScreenLinesWithBoxes(listOf(lines))
+        assertEquals("今天天气真好，我们去公园散步吧，顺便买咖啡。", doc.text)
+        assertEquals(doc.text.length, doc.charBoxes.size)
+
+        val clauses = ReadHighlightAligner.buildClausesForChunk(doc, doc.text, 0)
+        assertEquals(listOf("今天天气真好，", "我们去公园散步吧，", "顺便买咖啡。"), clauses.map { it.text })
+        // 第一句在第一行，占 1 个矩形；第二句跨第一行末尾和第二行开头，自动拆为 2 个矩形；第三句在第二行，占 1 个矩形
+        assertEquals(1, clauses[0].boxes.size)
+        assertEquals(2, clauses[1].boxes.size)
+        assertEquals(1, clauses[2].boxes.size)
+        assertTrue(clauses[1].boxes[0].top < clauses[1].boxes[1].top)
+    }
+
+    @Test
+    fun clauseSplitterProtectsDecimalsAndThousandsSeparators() {
+        val text = "今天营收达到1,000万元，同比增长3.14%，效果非常好。"
+        val ranges = ReadHighlightAligner.splitIntoClauseRanges(text)
+        val clauses = ranges.map { text.substring(it.first, it.last + 1) }
+        assertEquals(listOf("今天营收达到1,000万元，", "同比增长3.14%，", "效果非常好。"), clauses)
+    }
+
+    @Test
+    fun timedCueAlignmentUsesExactWordBoundariesAndFallsBackCleanly() {
+        val text = "今天天气真好，我们去公园散步吧，顺便买杯咖啡。"
+        val doc = OcrTextFormatter.joinScreenLinesWithBoxes(
+            listOf(listOf(OcrTextFormatter.Line(text, 200..240, 40..900)))
+        )
+        val clauses = ReadHighlightAligner.buildClausesForChunk(doc, text, 0)
+        assertEquals(3, clauses.size)
+
+        val wordBoundaries = listOf(
+            WordTiming("今天", 47L, 345L),
+            WordTiming("天气", 392L, 321L),
+            WordTiming("真", 726L, 214L),
+            WordTiming("好", 940L, 321L),
+            WordTiming("我们", 1523L, 202L),
+            WordTiming("去", 1726L, 119L),
+            WordTiming("公园", 1857L, 333L),
+            WordTiming("散步", 2190L, 392L),
+            WordTiming("吧", 2583L, 226L),
+            WordTiming("顺便", 3083L, 357L),
+            WordTiming("买", 3452L, 166L),
+            WordTiming("杯", 3619L, 130L),
+            WordTiming("咖啡", 3750L, 464L),
+        )
+
+        val exactCues = ReadHighlightAligner.buildTimedCues(text, clauses, wordBoundaries, audioDurationMs = 4600L)
+        assertEquals(3, exactCues.size)
+        assertEquals(0L, exactCues[0].startMs)
+        assertEquals(1523L, exactCues[1].startMs)
+        assertEquals(3083L, exactCues[2].startMs)
+
+        // 离线或无边界数据时自动降级为单调平滑时间轴
+        val fallbackCues = ReadHighlightAligner.buildTimedCues(text, clauses, emptyList(), audioDurationMs = 4500L)
+        assertEquals(3, fallbackCues.size)
+        assertEquals(0L, fallbackCues[0].startMs)
+        assertTrue(fallbackCues[1].startMs in 900L..2200L)
+        assertTrue(fallbackCues[2].startMs > fallbackCues[1].startMs)
+    }
+
+    @Test
+    fun translatedDocumentMapsChineseSentencesBackToEnglishScreenBoxes() {
+        val englishLines = listOf(
+            OcrTextFormatter.Line("First sentence is here.", 100..130, 40..500),
+            OcrTextFormatter.Line("Second sentence follows.", 200..230, 40..520),
+        )
+        val origDoc = OcrTextFormatter.joinScreenLinesWithBoxes(listOf(englishLines))
+        val translatedText = "第一句在这里。第二句紧随其后。"
+        val mapped = ReadHighlightAligner.mapTranslatedDocument(
+            originalDoc = origDoc,
+            translatedText = translatedText,
+            alignedPairs = listOf(
+                "第一句在这里。" to "First sentence is here.",
+                "第二句紧随其后。" to "Second sentence follows.",
+            ),
+        )
+        val clauses = ReadHighlightAligner.buildClausesForChunk(mapped, translatedText, 0)
+        assertEquals(2, clauses.size)
+        assertEquals(100f, clauses[0].boxes.first().top, 0.01f)
+        assertEquals(200f, clauses[1].boxes.first().top, 0.01f)
+    }
 }

@@ -15,6 +15,7 @@ enum class EdgeHandleState {
     IDLE,
     PREPARING,
     SPEAKING,
+    PAUSED,
 }
 
 /**
@@ -29,6 +30,7 @@ class EdgeHandleView(context: Context) : View(context) {
     private var state: EdgeHandleState = EdgeHandleState.IDLE
     private var pressedVisual: Boolean = false
     private var dockedOnRight: Boolean = true
+    private var elevatedOverReadingOverlay: Boolean = false
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -88,6 +90,12 @@ class EdgeHandleView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun setElevatedOverReadingOverlay(elevated: Boolean) {
+        if (elevatedOverReadingOverlay == elevated) return
+        elevatedOverReadingOverlay = elevated
+        invalidate()
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
@@ -120,16 +128,32 @@ class EdgeHandleView(context: Context) : View(context) {
             }
 
             EdgeHandleState.PREPARING -> {
-                val alphaFill = if (pressedVisual) 185 else 92
-                val alphaBorder = if (pressedVisual) 140 else 68
+                val alphaFill = when {
+                    pressedVisual -> 185
+                    elevatedOverReadingOverlay -> 122
+                    else -> 92
+                }
+                val alphaBorder = when {
+                    pressedVisual -> 140
+                    elevatedOverReadingOverlay -> 116
+                    else -> 68
+                }
                 fillPaint.color = Color.argb(alphaFill, 108, 130, 148)
                 borderPaint.color = Color.argb(alphaBorder, 220, 232, 242)
             }
 
-            EdgeHandleState.SPEAKING -> {
-                val alphaFill = if (pressedVisual) 176 else 54
-                val alphaBorder = if (pressedVisual) 136 else 54
-                fillPaint.color = Color.argb(alphaFill, 130, 140, 154)
+            EdgeHandleState.SPEAKING, EdgeHandleState.PAUSED -> {
+                val alphaFill = when {
+                    pressedVisual -> 182
+                    elevatedOverReadingOverlay -> 124
+                    else -> 54
+                }
+                val alphaBorder = when {
+                    pressedVisual -> 146
+                    elevatedOverReadingOverlay -> 120
+                    else -> 54
+                }
+                fillPaint.color = Color.argb(alphaFill, 120, 134, 150)
                 borderPaint.color = Color.argb(alphaBorder, 225, 232, 240)
             }
         }
@@ -162,13 +186,23 @@ class EdgeHandleView(context: Context) : View(context) {
             }
 
             EdgeHandleState.PREPARING -> {
-                cuePaint.color = Color.argb(if (pressedVisual) 235 else 130, 235, 242, 248)
+                val alpha = when {
+                    pressedVisual -> 235
+                    elevatedOverReadingOverlay -> 196
+                    else -> 130
+                }
+                cuePaint.color = Color.argb(alpha, 235, 242, 248)
                 canvas.drawCircle(cx, cy, dp(1.9f), cuePaint)
             }
 
-            EdgeHandleState.SPEAKING -> {
-                val half = dp(2.1f)
-                cuePaint.color = Color.argb(if (pressedVisual) 235 else 108, 226, 232, 240)
+            EdgeHandleState.SPEAKING, EdgeHandleState.PAUSED -> {
+                val half = dp(2.2f)
+                val alpha = when {
+                    pressedVisual -> 240
+                    elevatedOverReadingOverlay -> 208
+                    else -> 108
+                }
+                cuePaint.color = Color.argb(alpha, 232, 238, 246)
                 cueRect.set(cx - half, cy - half, cx + half, cy + half)
                 canvas.drawRoundRect(cueRect, dp(1.1f), dp(1.1f), cuePaint)
             }

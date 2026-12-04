@@ -90,6 +90,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.liweimin.ttsreader.core.AppLogger
 import com.liweimin.ttsreader.core.AudioFocusMode
+import com.liweimin.ttsreader.core.HighlightColorTheme
 import com.liweimin.ttsreader.core.SettingsRepository
 import com.liweimin.ttsreader.core.TtsEngineType
 import com.liweimin.ttsreader.core.UserSettings
@@ -663,8 +664,58 @@ private fun SettingsTab(
             }
         }
 
-        // 3. 偏好设置
+        // 3. 偏好设置（含静止截屏与短句高亮跟读）
         SettingsSectionCard(title = "偏好设置") {
+            SwitchSettingRow(
+                title = "朗读时静止画面并高亮跟读",
+                subtitle = "松手后保持截屏静止并按短句高亮，轻点屏幕暂停/继续，点耳片停止",
+                checked = settings.enableReadHighlight,
+                onCheckedChange = { v -> scope.launch { settingsRepository.updateReadHighlight(v) } },
+            )
+            if (settings.enableReadHighlight) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "高亮配色",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                HighlightColorTheme.entries.forEach { theme ->
+                    val swatchColor = when (theme) {
+                        HighlightColorTheme.CYAN -> Color(0xFF38BDF8)
+                        HighlightColorTheme.AMBER -> Color(0xFFFFCA28)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { scope.launch { settingsRepository.updateHighlightColorTheme(theme) } }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = settings.highlightColorTheme == theme,
+                            onClick = { scope.launch { settingsRepository.updateHighlightColorTheme(theme) } },
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .background(swatchColor),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(theme.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                theme.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
             SwitchSettingRow(
                 title = "英文自动翻译为中文朗读",
                 subtitle = "中文夹杂英文术语保持原样秒读，大段英文自动译成中文朗读",

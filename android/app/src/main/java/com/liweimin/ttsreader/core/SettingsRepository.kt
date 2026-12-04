@@ -71,6 +71,24 @@ object VoiceCatalog {
         options.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: options.first()
 }
 
+enum class HighlightColorTheme(val key: String, val title: String, val description: String) {
+    CYAN(
+        key = "cyan",
+        title = "清透天青（推荐）",
+        description = "与框选视觉统一，深浅色背景自动适配",
+    ),
+    AMBER(
+        key = "amber",
+        title = "暖琥珀荧光",
+        description = "纸面荧光笔质感，温和护眼聚焦",
+    );
+
+    companion object {
+        fun fromKey(key: String?): HighlightColorTheme =
+            entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: CYAN
+    }
+}
+
 data class UserSettings(
     val engine: TtsEngineType = TtsEngineType.EDGE,
     val edgeVoice: String = "zh-CN-XiaoxiaoNeural",
@@ -78,6 +96,8 @@ data class UserSettings(
     val speechVolume: Float = 0.90f,
     val audioFocusMode: AudioFocusMode = AudioFocusMode.MIX,
     val enableAutoTranslation: Boolean = true,
+    val enableReadHighlight: Boolean = true,
+    val highlightColorTheme: HighlightColorTheme = HighlightColorTheme.CYAN,
     val maxChars: Int = 12000,
     val floatingButtonYFraction: Float = 0.42f,
     val floatingButtonOnRight: Boolean = true,
@@ -92,6 +112,8 @@ class SettingsRepository(private val context: Context) {
         val SPEECH_VOLUME = floatPreferencesKey("speech_volume")
         val AUDIO_FOCUS_MODE = stringPreferencesKey("audio_focus_mode")
         val AUTO_TRANSLATION = booleanPreferencesKey("enable_auto_translation")
+        val READ_HIGHLIGHT = booleanPreferencesKey("enable_read_highlight")
+        val HIGHLIGHT_COLOR_THEME = stringPreferencesKey("highlight_color_theme")
         val MAX_CHARS = intPreferencesKey("max_chars")
         val FLOATING_Y_FRACTION = floatPreferencesKey("floating_y_fraction")
         val FLOATING_ON_RIGHT = booleanPreferencesKey("floating_on_right")
@@ -127,6 +149,14 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.AUTO_TRANSLATION] = enabled }
     }
 
+    suspend fun updateReadHighlight(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.READ_HIGHLIGHT] = enabled }
+    }
+
+    suspend fun updateHighlightColorTheme(theme: HighlightColorTheme) {
+        context.dataStore.edit { it[Keys.HIGHLIGHT_COLOR_THEME] = theme.key }
+    }
+
     suspend fun updateFloatingPosition(yFraction: Float, onRight: Boolean) {
         context.dataStore.edit {
             it[Keys.FLOATING_Y_FRACTION] = yFraction.coerceIn(0.12f, 0.85f)
@@ -142,6 +172,8 @@ class SettingsRepository(private val context: Context) {
             speechVolume = (prefs[Keys.SPEECH_VOLUME] ?: 0.90f).coerceIn(0.1f, 1.0f),
             audioFocusMode = AudioFocusMode.fromKey(prefs[Keys.AUDIO_FOCUS_MODE]),
             enableAutoTranslation = prefs[Keys.AUTO_TRANSLATION] ?: true,
+            enableReadHighlight = prefs[Keys.READ_HIGHLIGHT] ?: true,
+            highlightColorTheme = HighlightColorTheme.fromKey(prefs[Keys.HIGHLIGHT_COLOR_THEME]),
             maxChars = (prefs[Keys.MAX_CHARS] ?: 12000).coerceIn(500, 30000),
             floatingButtonYFraction = (prefs[Keys.FLOATING_Y_FRACTION] ?: 0.42f).coerceIn(0.12f, 0.85f),
             floatingButtonOnRight = prefs[Keys.FLOATING_ON_RIGHT] ?: true,

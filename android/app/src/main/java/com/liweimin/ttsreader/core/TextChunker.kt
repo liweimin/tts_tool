@@ -7,38 +7,68 @@ package com.liweimin.ttsreader.core
  */
 object TextChunker {
 
+    data class TextChunk(
+        val text: String,
+        val startOffset: Int,
+        val endOffset: Int,
+    )
+
     private val hardDelimiters = setOf('。', '！', '？', '!', '?', '\n')
     private val softDelimiters = setOf('；', ';', '，', ',', '：', ':', '、')
 
-    fun split(text: String, firstChunkTarget: Int = 110, nextChunkTarget: Int = 320): List<String> {
-        val cleaned = text.trim()
-        if (cleaned.isEmpty()) return emptyList()
-        if (cleaned.length <= firstChunkTarget) return listOf(cleaned)
+    fun split(text: String, firstChunkTarget: Int = 110, nextChunkTarget: Int = 320): List<String> =
+        splitWithOffsets(text, firstChunkTarget, nextChunkTarget).map { it.text }
 
-        val chunks = mutableListOf<String>()
-        var index = 0
+    fun splitWithOffsets(
+        text: String,
+        firstChunkTarget: Int = 110,
+        nextChunkTarget: Int = 320,
+    ): List<TextChunk> {
+        var leadingTrim = 0
+        while (leadingTrim < text.length && text[leadingTrim].isWhitespace()) leadingTrim++
+        var trailingTrim = text.length
+        while (trailingTrim > leadingTrim && text[trailingTrim - 1].isWhitespace()) trailingTrim--
+        if (leadingTrim >= trailingTrim) return emptyList()
+
+        val cleanedLen = trailingTrim - leadingTrim
+        if (cleanedLen <= firstChunkTarget) {
+            return listOf(
+                TextChunk(
+                    text = text.substring(leadingTrim, trailingTrim),
+                    startOffset = leadingTrim,
+                    endOffset = trailingTrim,
+                )
+            )
+        }
+
+        val chunks = mutableListOf<TextChunk>()
+        var index = leadingTrim
         var isFirst = true
 
-        while (index < cleaned.length) {
-            while (index < cleaned.length && cleaned[index].isWhitespace()) {
+        while (index < trailingTrim) {
+            while (index < trailingTrim && text[index].isWhitespace()) {
                 index++
             }
-            if (index >= cleaned.length) break
+            if (index >= trailingTrim) break
 
             val target = if (isFirst) firstChunkTarget else nextChunkTarget
             val maxLen = (target * 1.35).toInt()
-            val remaining = cleaned.length - index
+            val remaining = trailingTrim - index
 
             if (remaining <= maxLen) {
-                val tail = cleaned.substring(index).trim()
-                if (tail.isNotEmpty()) chunks.add(tail)
+                var pieceEnd = trailingTrim
+                while (pieceEnd > index && text[pieceEnd - 1].isWhitespace()) pieceEnd--
+                if (pieceEnd > index) {
+                    chunks.add(TextChunk(text.substring(index, pieceEnd), index, pieceEnd))
+                }
                 break
             }
 
-            val splitEnd = findBestSplitIndex(cleaned, index, target, maxLen, isFirst)
-            val piece = cleaned.substring(index, splitEnd).trim()
-            if (piece.isNotEmpty()) {
-                chunks.add(piece)
+            val splitEnd = findBestSplitIndex(text, index, target, maxLen, isFirst, trailingTrim)
+            var pieceEnd = splitEnd
+            while (pieceEnd > index && text[pieceEnd - 1].isWhitespace()) pieceEnd--
+            if (pieceEnd > index) {
+                chunks.add(TextChunk(text.substring(index, pieceEnd), index, pieceEnd))
                 isFirst = false
             }
             index = splitEnd
@@ -53,8 +83,9 @@ object TextChunker {
         target: Int,
         maxLen: Int,
         isFirst: Boolean,
+        endBound: Int,
     ): Int {
-        val searchEnd = minOf(text.length, start + maxLen)
+        val searchEnd = minOf(endBound, start + maxLen)
         val minPreferred = minOf(
             searchEnd,
             start + if (isFirst) 12 else (target / 2).coerceAtLeast(18),
@@ -67,7 +98,7 @@ object TextChunker {
                 return i + 1
             }
             // 英文句号：避免切断小数点或缩写如 3.14
-            if (ch == '.' && (i + 1 >= text.length || text[i + 1].isWhitespace())) {
+            if (ch == '.' && (i + 1 >= endBound || text[i + 1].isWhitespace())) {
                 return i + 1
             }
         }
@@ -87,6 +118,6 @@ object TextChunker {
         }
 
         // 4. 兜底硬切
-        return minOf(text.length, start + target)
+        return minOf(endBound, start + target)
     }
 }

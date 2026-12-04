@@ -39,9 +39,25 @@ object ImageOcrHelper {
     }
 
     suspend fun recognizeBitmap(context: Context, bitmap: Bitmap): String =
-        recognize(context, bitmap, joinWrappedLines = true)
+        recognizeWithLayout(context, bitmap, joinWrappedLines = true, offsetX = 0, offsetY = 0).text
+
+    suspend fun recognizeBitmapWithLayout(
+        context: Context,
+        bitmap: Bitmap,
+        offsetX: Int = 0,
+        offsetY: Int = 0,
+    ): OcrDocument = recognizeWithLayout(context, bitmap, joinWrappedLines = true, offsetX = offsetX, offsetY = offsetY)
 
     private suspend fun recognize(context: Context, bitmap: Bitmap, joinWrappedLines: Boolean): String =
+        recognizeWithLayout(context, bitmap, joinWrappedLines = joinWrappedLines, offsetX = 0, offsetY = 0).text
+
+    private suspend fun recognizeWithLayout(
+        context: Context,
+        bitmap: Bitmap,
+        joinWrappedLines: Boolean,
+        offsetX: Int,
+        offsetY: Int,
+    ): OcrDocument =
         withContext(Dispatchers.Default) {
             lock.withLock {
                 val start = SystemClock.elapsedRealtime()
@@ -55,27 +71,43 @@ object ImageOcrHelper {
                     val box = region.crop
                     val crop = Bitmap.createBitmap(bitmap, box.left, box.top, box.width, box.height)
                     try {
-                        val text = engine.readLine(crop)
-                        if (text.isNotBlank()) {
-                            lines.add(OcrTextFormatter.Line(text, region.lineBounds, box.left until box.right))
+                        val lineRec = engine.readLineWithSteps(crop)
+                        if (lineRec.decoded.text.isNotBlank()) {
+                            val charBoxes = PaddleOcrPostProcessor.mapCharBoxes(
+                                decoded = lineRec.decoded,
+                                region = region,
+                                resizedWidth = lineRec.resizedWidth,
+                                paddedWidth = lineRec.paddedWidth,
+                                offsetX = offsetX,
+                                offsetY = offsetY,
+                            )
+                            lines.add(
+                                OcrTextFormatter.Line(
+                                    text = lineRec.decoded.text,
+                                    verticalBounds = region.lineBounds,
+                                    horizontalBounds = box.left until box.right,
+                                    charBoxes = charBoxes,
+                                )
+                            )
                         }
                     } finally {
                         if (crop !== bitmap) crop.recycle()
                     }
                 }
-                val text = if (joinWrappedLines) {
-                    OcrTextFormatter.joinScreenLines(listOf(lines))
+                val doc = if (joinWrappedLines) {
+                    OcrTextFormatter.joinScreenLinesWithBoxes(listOf(lines))
                 } else {
-                    OcrTextFormatter.cleanLines(lines.joinToString("\n") { it.text })
+                    val cleaned = OcrTextFormatter.cleanLines(lines.joinToString("\n") { it.text })
+                    OcrDocument(cleaned, List(cleaned.length) { null }, List(cleaned.length) { -1 })
                 }
                 val done = SystemClock.elapsedRealtime()
                 AppLogger.i(
                     TAG,
-                    "PaddleOCR recognized ${text.length} chars in ${lines.size} lines. " +
+                    "PaddleOCR recognized ${doc.text.length} chars in ${lines.size} lines. " +
                         "Models ${modelsReady - start} ms, detection ${detectionDone - modelsReady} ms, " +
                         "recognition and formatting ${done - detectionDone} ms.",
                 )
-                text
+                doc
             }
         }
 
@@ -106,17 +138,24 @@ object ImageOcrHelper {
             }
         }
 
-        fun readLine(bitmap: Bitmap): String {
+        data class LineRecognition(
+            val decoded: PaddleOcrPostProcessor.CtcDecodeResult,
+            val resizedWidth: Int,
+            val paddedWidth: Int,
+        )
+
+        fun readLineWithSteps(bitmap: Bitmap): LineRecognition {
             val height = 48
             val width = ceil(bitmap.width.toDouble() * height / bitmap.height).toInt().coerceIn(1, 1536)
             val paddedWidth = maxOf(320, (width + 31) / 32 * 32)
             val input = encodeBitmap(bitmap, width, height, paddedWidth, REC_MEAN, REC_STD)
-            return runModel(recognizer, input, paddedWidth, height) { output ->
+            val decoded = runModel(recognizer, input, paddedWidth, height) { output ->
                 val tokens = checkNotNull(output.longBuffer)
                 val shape = output.info.shape
                 require(shape.size == 2 && shape[0] == 1L && shape[1] == tokens.remaining().toLong())
-                PaddleOcrPostProcessor.decodeCtc(tokens, alphabet)
+                PaddleOcrPostProcessor.decodeCtcWithSteps(tokens, alphabet)
             }
+            return LineRecognition(decoded, resizedWidth = width, paddedWidth = paddedWidth)
         }
 
         private fun createSession(context: Context, name: String): OrtSession =

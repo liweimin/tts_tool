@@ -54,11 +54,11 @@
 
 ---
 
-# 二、Android 客户端交接说明（v0.3.2-paddle）
+# 二、Android 客户端交接说明（v0.3.3-paddle）
 
 ## 1. 当前版本与定位
-- 版本：**AI朗读 Paddle `0.3.2-paddle`**（`versionCode = 8`，应用 ID `com.liweimin.ttsreader.paddle`，纯 ARM64 Release 包约 `46.23 MiB`）。
-- 产品定位：**极简单功能**——只做「贴边小耳片轻点截屏 → 全屏框选 → PP-OCRv5 离线高精度识字 → 松手自动朗读 → 轻点即停」，支持与音乐软件同时混音播放，以及锁屏后保留耳片、主动点击原地 1 秒续期。
+- 版本：**AI朗读 Paddle `0.3.3-paddle`**（`versionCode = 9`，应用 ID `com.liweimin.ttsreader.paddle`，纯 ARM64 Release 包约 `46.26 MiB`）。
+- 产品定位：**极简单功能**——只做「贴边小耳片轻点截屏 → 全屏框选 → PP-OCRv5 离线高精度识字 → 静止画面短句高亮跟读（轻点暂停/继续、点耳片停止）」，支持与音乐软件同时混音播放，以及锁屏后保留耳片、主动点击原地 1 秒续期。
 - 已移除所有不稳定或冗余入口：无障碍服务、划词菜单、剪贴板朗读、系统分享接收、下拉磁贴、首页朗读历史、旧版 ML Kit 识别源码。
 
 ## 2. 核心文件结构（`android/app/src/`）
@@ -66,9 +66,10 @@
 - `ui/EdgeHandleView.kt`：零发光、零动画贴边小耳片（视觉探出 `12dp × 52dp`，触控热区 `24dp × 60dp`）；待机雾灰蓝微显、朗读自动淡化隐身；接入 `systemGestureExclusionRects` 避免小米右滑返回误触。
 - `ui/ProjectionRenewActivity.kt`：独立透明任务（`singleInstance` + `taskAffinity=""`）中转授权页；锁屏导致会话断开后，仅在用户主动轻点耳片时于当前应用原地弹出 1 秒确认窗，确认后自动进入框选而不拉起 `MainActivity`。
 - `service/FloatingTriggerService.kt`：`mediaProjection|specialUse` 双类型前台服务；会话断开时降级为 `SPECIAL_USE` 保活耳片不被 60 秒回收，同时托管耳片拖拽/吸边/点击逻辑、截屏会话与全屏框选遮罩。
-- `service/RegionOverlayController.kt` & `ui/RegionSelectionLayout.kt`：全屏框选遮罩与裁剪，松手直交 OCR。
-- `paddle/java/.../ImageOcrHelper.kt` & `PaddleOcrPostProcessor.kt` & `core/OcrTextFormatter.kt`：ONNX Runtime 运行 `PP-OCRv5_mobile` 检测与识别模型（构建期自动下载、SHA-256 校验并为 `rec.onnx` 注入 ArgMax 输出节点）。
-- `service/TtsPlaybackService.kt` & `core/AudioPlaybackManager.kt` & `core/EdgeTtsClient.kt` & `core/TextTranslator.kt`：Edge-TTS 合成 + 本地离线 TTS 降级 + `AudioFocusMode.MIX` 混音与独立音量 + 中英智能翻译。
+- `service/RegionOverlayController.kt` & `ui/RegionSelectionLayout.kt`：全屏框选遮罩与静止高亮跟读浮层；开启高亮跟读（默认）时松手原地保持画面静止，自动采样深浅底色并绘制无下划线圆角短句高亮（清透天青 / 暖琥珀荧光），轻点画面暂停/继续，置顶耳片或返回手势停止退出。
+- `core/ReadHighlightModels.kt` & `core/ReadHighlightAligner.kt`：纯 Kotlin 短句切分、CTC 逐字符坐标对齐、Edge-TTS `WordBoundary` 毫秒级时间轴匹配、无边界权重估算兜底与英译中逐句坐标映射。
+- `paddle/java/.../ImageOcrHelper.kt` & `PaddleOcrPostProcessor.kt` & `core/OcrTextFormatter.kt`：ONNX Runtime 运行 `PP-OCRv5_mobile` 检测与识别模型（构建期自动下载、SHA-256 校验并为 `rec.onnx` 注入 ArgMax 输出节点），在 CTC 解码循环中顺带输出逐字符屏幕坐标。
+- `service/TtsPlaybackService.kt` & `core/AudioPlaybackManager.kt` & `core/EdgeTtsClient.kt` & `core/TextTranslator.kt`：Edge-TTS 合成（含 `WordBoundary` 边界解析）+ 事件驱动低功耗高亮调度 + 暂停/续播 + 本地离线 TTS 降级 + `AudioFocusMode.MIX` 混音与独立音量 + 中英智能翻译（逐句对照）。
 - `ui/MainActivity.kt` & `ui/XiaomiPermissionHelper.kt`：3 标签极简界面（`朗读台` / `设置` / `日志`），授权 `MediaProjection` 后自动 `moveTaskToBack(true)` 返回桌面。
 
 ## 3. AI 接手防踩坑清单（重要）
@@ -91,4 +92,4 @@
 
 ## 5. 最近真机与模拟器验证记录
 - **REDMI Turbo 5（HyperOS）真机**：连续 7 次 `MediaProjection` 截屏零弹窗、单次约 `130ms`；ChatGPT 185 字 12 行离线识别 `1.4s`；本地离线 TTS 降级就绪；关闭小米「屏幕共享防护」后微信截屏清晰识别。
-- **Android 14（API 34）模拟器**：验证 `v0.3.0 → v0.3.1` 同签名无缝覆盖升级、贴边小耳片右缘零间隙贴合、垂直滑轨拖动、待机雾灰蓝微显 → 朗读自动淡化隐身 → 轻点即停 → 再次截屏 0 弹窗全链路通过。
+- **Android 15（API 35）模拟器 & REDMI 真机（v0.3.3-paddle）**：验证 16 项 JVM 单元测试全通、白底跨行短句高亮与段落切换、深色底小字冒号短句高亮、轻点屏幕暂停（静置保留当前高亮色块）/再点继续、置顶耳片一键停止退出、以及读完自动收起全链路通过；真机实测通过。

@@ -11,6 +11,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -58,6 +59,12 @@ object EdgeTtsClient {
             .build()
     }
 
+    data class SynthesisResult(
+        val mp3Bytes: ByteArray,
+        val wordBoundaries: List<WordTiming> = emptyList(),
+        val sentenceBoundaries: List<WordTiming> = emptyList(),
+    )
+
     private class EdgeHttpStatusException(
         val code: Int,
         val serverDate: String?,
@@ -68,7 +75,19 @@ object EdgeTtsClient {
         text: String,
         voiceId: String,
         speechRate: Float,
-    ): ByteArray = withContext(Dispatchers.IO) {
+    ): ByteArray = synthesizeWithTimings(
+        text = text,
+        voiceId = voiceId,
+        speechRate = speechRate,
+        requestBoundaries = false,
+    ).mp3Bytes
+
+    suspend fun synthesizeWithTimings(
+        text: String,
+        voiceId: String,
+        speechRate: Float,
+        requestBoundaries: Boolean = true,
+    ): SynthesisResult = withContext(Dispatchers.IO) {
         val cleaned = removeIncompatibleChars(text).trim()
         require(cleaned.isNotEmpty()) { "Text is empty after cleaning" }
 
@@ -83,7 +102,13 @@ object EdgeTtsClient {
                 delay(waitMs)
             }
             try {
-                return@withContext synthesizeWithClockRetry(WSS_URL_PRIMARY, cleaned, fullVoiceName, rateStr)
+                return@withContext synthesizeWithClockRetry(
+                    WSS_URL_PRIMARY,
+                    cleaned,
+                    fullVoiceName,
+                    rateStr,
+                    requestBoundaries,
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: EdgeHttpStatusException) {
@@ -105,7 +130,13 @@ object EdgeTtsClient {
 
         // 兜底尝试旧端点一次
         try {
-            return@withContext synthesizeWithClockRetry(WSS_URL_LEGACY, cleaned, fullVoiceName, rateStr)
+            return@withContext synthesizeWithClockRetry(
+                WSS_URL_LEGACY,
+                cleaned,
+                fullVoiceName,
+                rateStr,
+                requestBoundaries,
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -120,13 +151,14 @@ object EdgeTtsClient {
         text: String,
         fullVoiceName: String,
         rateStr: String,
-    ): ByteArray {
+        requestBoundaries: Boolean,
+    ): SynthesisResult {
         return try {
-            executeWebSocketSynthesis(baseUrl, text, fullVoiceName, rateStr)
+            executeWebSocketSynthesis(baseUrl, text, fullVoiceName, rateStr, requestBoundaries)
         } catch (e: EdgeHttpStatusException) {
             if (e.code == 403 && adjustClockSkewFromHeader(e.serverDate)) {
                 AppLogger.i(TAG, "Adjusted Edge-TTS clock skew to ${clockSkewSeconds.roundToInt()}s, retrying...")
-                executeWebSocketSynthesis(baseUrl, text, fullVoiceName, rateStr)
+                executeWebSocketSynthesis(baseUrl, text, fullVoiceName, rateStr, requestBoundaries)
             } else {
                 throw e
             }
@@ -138,7 +170,8 @@ object EdgeTtsClient {
         text: String,
         fullVoiceName: String,
         rateStr: String,
-    ): ByteArray = suspendCancellableCoroutine { cont ->
+        requestBoundaries: Boolean,
+    ): SynthesisResult = suspendCancellableCoroutine { cont ->
         val connectionId = uuidHex()
         val requestId = uuidHex()
         val fullUrl = "$baseUrl&ConnectionId=$connectionId" +
@@ -161,7 +194,10 @@ object EdgeTtsClient {
             .build()
 
         val audioBuffer = ByteArrayOutputStream(32 * 1024)
+        val wordBoundaries = mutableListOf<WordTiming>()
+        val sentenceBoundaries = mutableListOf<WordTiming>()
         var finished = false
+        val boundaryFlag = if (requestBoundaries) "true" else "false"
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -171,7 +207,7 @@ object EdgeTtsClient {
                     append("Content-Type:application/json; charset=utf-8\r\n")
                     append("Path:speech.config\r\n\r\n")
                     append(
-                        """{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}"""
+                        """{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"$boundaryFlag","wordBoundaryEnabled":"$boundaryFlag"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}"""
                     )
                     append("\r\n")
                 }
@@ -197,13 +233,23 @@ object EdgeTtsClient {
 
             override fun onMessage(webSocket: WebSocket, textMessage: String) {
                 if (finished) return
+                if (requestBoundaries && textMessage.contains("Path:audio.metadata")) {
+                    parseMetadataFrame(textMessage, wordBoundaries, sentenceBoundaries)
+                    return
+                }
                 if (textMessage.contains("Path:turn.end")) {
                     finished = true
                     webSocket.close(1000, "done")
                     val bytes = audioBuffer.toByteArray()
                     if (cont.isActive) {
                         if (bytes.isNotEmpty()) {
-                            cont.resume(bytes)
+                            cont.resume(
+                                SynthesisResult(
+                                    mp3Bytes = bytes,
+                                    wordBoundaries = wordBoundaries.sortedBy { it.offsetMs },
+                                    sentenceBoundaries = sentenceBoundaries.sortedBy { it.offsetMs },
+                                )
+                            )
                         } else {
                             cont.resumeWithException(IllegalStateException("Edge-TTS returned empty audio"))
                         }
@@ -249,7 +295,13 @@ object EdgeTtsClient {
                 if (!cont.isActive) return
                 val bytes = audioBuffer.toByteArray()
                 if (bytes.isNotEmpty()) {
-                    cont.resume(bytes)
+                    cont.resume(
+                        SynthesisResult(
+                            mp3Bytes = bytes,
+                            wordBoundaries = wordBoundaries.sortedBy { it.offsetMs },
+                            sentenceBoundaries = sentenceBoundaries.sortedBy { it.offsetMs },
+                        )
+                    )
                 } else {
                     cont.resumeWithException(IllegalStateException("Edge-TTS closed early ($code: $reason)"))
                 }
@@ -260,6 +312,37 @@ object EdgeTtsClient {
         cont.invokeOnCancellation {
             finished = true
             ws.cancel()
+        }
+    }
+
+    internal fun parseMetadataFrame(
+        textMessage: String,
+        wordBoundaries: MutableList<WordTiming>,
+        sentenceBoundaries: MutableList<WordTiming>,
+    ) {
+        val bodyIdx = textMessage.indexOf("\r\n\r\n")
+        val jsonBody = if (bodyIdx >= 0) textMessage.substring(bodyIdx + 4).trim() else textMessage.trim()
+        if (!jsonBody.startsWith("{")) return
+        try {
+            val root = JSONObject(jsonBody)
+            val items = root.optJSONArray("Metadata") ?: return
+            for (i in 0 until items.length()) {
+                val item = items.optJSONObject(i) ?: continue
+                val type = item.optString("Type")
+                val data = item.optJSONObject("Data") ?: continue
+                val textObj = data.optJSONObject("text") ?: continue
+                val tokenText = textObj.optString("Text")
+                if (tokenText.isEmpty()) continue
+                val offsetMs = (data.optLong("Offset", 0L) / 10_000L).coerceAtLeast(0L)
+                val durationMs = (data.optLong("Duration", 0L) / 10_000L).coerceAtLeast(0L)
+                val timing = WordTiming(text = tokenText, offsetMs = offsetMs, durationMs = durationMs)
+                when (type) {
+                    "WordBoundary" -> wordBoundaries.add(timing)
+                    "SentenceBoundary" -> sentenceBoundaries.add(timing)
+                }
+            }
+        } catch (_: Exception) {
+            // 忽略单帧异常元数据，不影响音频流合成
         }
     }
 

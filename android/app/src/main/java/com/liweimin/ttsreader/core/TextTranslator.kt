@@ -61,19 +61,27 @@ object TextTranslator {
         return false
     }
 
-    suspend fun translateToChinese(text: String): String? = withContext(Dispatchers.IO) {
+    data class AlignedTranslation(
+        val translatedText: String,
+        val pairs: List<Pair<String, String>>,
+    )
+
+    suspend fun translateToChinese(text: String): String? =
+        translateToChineseAligned(text)?.translatedText
+
+    suspend fun translateToChineseAligned(text: String): AlignedTranslation? = withContext(Dispatchers.IO) {
         if (text.isBlank()) return@withContext null
 
         // 通道 1：Google Translate (2.5s 快速连接超时)
-        translateGoogle(text)?.let { return@withContext it }
+        translateGoogleAligned(text)?.let { return@withContext it }
 
         // 通道 2：MyMemory 国内直连分段翻译（避开 500 字符上限）
-        translateMyMemory(text)?.let { return@withContext it }
+        translateMyMemoryAligned(text)?.let { return@withContext it }
 
         null
     }
 
-    private fun translateGoogle(text: String): String? {
+    private fun translateGoogleAligned(text: String): AlignedTranslation? {
         return try {
             val formBody = FormBody.Builder()
                 .add("client", "gtx")
@@ -99,17 +107,20 @@ object TextTranslator {
                 if (root.length() == 0) return null
                 val sentences = root.optJSONArray(0) ?: return null
                 val sb = StringBuilder()
+                val pairs = mutableListOf<Pair<String, String>>()
                 for (i in 0 until sentences.length()) {
                     val part = sentences.optJSONArray(i)
                     val piece = part?.optString(0)
+                    val orig = part?.optString(1).orEmpty()
                     if (!piece.isNullOrEmpty()) {
                         sb.append(piece)
+                        pairs.add(piece to orig)
                     }
                 }
                 val translated = sb.toString().trim()
                 if (translated.isNotEmpty()) {
                     AppLogger.i(TAG, "Google Translate success (${text.length} -> ${translated.length} chars)")
-                    translated
+                    AlignedTranslation(translated, pairs)
                 } else {
                     null
                 }
@@ -120,28 +131,31 @@ object TextTranslator {
         }
     }
 
-    private fun translateMyMemory(text: String): String? {
+    private fun translateMyMemoryAligned(text: String): AlignedTranslation? {
         // MyMemory 免费接口严格限制单次 <= 500 字符，切到 <= 380 字符确保 100% 不超限
         val segments = TextChunker.split(text, firstChunkTarget = 340, nextChunkTarget = 340)
         if (segments.isEmpty()) return null
 
         val resultParts = ArrayList<String>(segments.size)
+        val pairs = ArrayList<Pair<String, String>>(segments.size)
         var anyTranslated = false
 
         for (seg in segments) {
             val piece = translateMyMemorySingle(seg)
             if (!piece.isNullOrBlank()) {
                 resultParts.add(piece)
+                pairs.add(piece to seg)
                 anyTranslated = true
             } else {
                 resultParts.add(seg)
+                pairs.add(seg to seg)
             }
         }
 
         if (!anyTranslated) return null
         val joined = resultParts.joinToString("\n").trim()
         AppLogger.i(TAG, "MyMemory fallback success (${segments.size} segments, ${text.length} -> ${joined.length} chars)")
-        return joined
+        return AlignedTranslation(joined, pairs)
     }
 
     private fun translateMyMemorySingle(segment: String): String? {

@@ -248,6 +248,23 @@ class FloatingTriggerService : Service() {
         scope.launch {
             PlaybackStateStore.uiState.collectLatest { state ->
                 updateHandleAppearance(state.phase)
+                if (regionOverlayController.isInReadingMode()) {
+                    if (state.phase == PlaybackPhase.IDLE) {
+                        regionOverlayController.dismiss(recycleBitmap = true)
+                        if (state.statusText == "框选区域未识别到文字" || state.statusText == "框选识字失败") {
+                            Toast.makeText(this@FloatingTriggerService, state.statusText, Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        regionOverlayController.updateReadingStatus(state.phase, state.statusText)
+                    }
+                }
+            }
+        }
+        scope.launch {
+            PlaybackStateStore.highlightBoxes.collectLatest { boxes ->
+                if (regionOverlayController.isInReadingMode()) {
+                    regionOverlayController.updateReadingHighlight(boxes)
+                }
             }
         }
     }
@@ -371,7 +388,10 @@ class FloatingTriggerService : Service() {
      */
     private fun onHandleTapped() {
         val phase = PlaybackStateStore.uiState.value.phase
-        if (phase != PlaybackPhase.IDLE) {
+        if (phase != PlaybackPhase.IDLE || regionOverlayController.isInReadingMode()) {
+            if (regionOverlayController.isInReadingMode()) {
+                regionOverlayController.dismiss(recycleBitmap = true)
+            }
             TtsPlaybackService.stop(this)
             return
         }
@@ -394,6 +414,7 @@ class FloatingTriggerService : Service() {
                 delay(initialDelayMs)
             }
             AppLogger.i(TAG, "Edge handle tapped: hiding handle and capturing single screen frame.")
+            val settings = settingsRepository.getCurrent()
             view.visibility = View.INVISIBLE
             delay(80L)
             capturer.captureSingleFrame { bitmap ->
@@ -404,10 +425,29 @@ class FloatingTriggerService : Service() {
                 if (bitmap != null) {
                     regionOverlayController.show(
                         bitmap = bitmap,
-                        onConfirmCrop = { cropped ->
-                            TtsPlaybackService.speakBitmap(this@FloatingTriggerService, cropped, source = "框选朗读")
+                        keepFrozenAfterSelection = settings.enableReadHighlight,
+                        highlightTheme = settings.highlightColorTheme,
+                        onConfirmCrop = { cropped, cropLeft, cropTop ->
+                            TtsPlaybackService.speakBitmap(
+                                context = this@FloatingTriggerService,
+                                bitmap = cropped,
+                                cropLeft = cropLeft,
+                                cropTop = cropTop,
+                                trackHighlight = settings.enableReadHighlight,
+                                source = "框选朗读",
+                            )
+                        },
+                        onEnterReadingMode = {
+                            bringHandleToFrontOverOverlay()
+                        },
+                        onTogglePause = {
+                            TtsPlaybackService.togglePause(this@FloatingTriggerService)
+                        },
+                        onStopReading = {
+                            TtsPlaybackService.stop(this@FloatingTriggerService)
                         },
                         onDismiss = {
+                            handleView?.setElevatedOverReadingOverlay(false)
                             handleView?.visibility = View.VISIBLE
                             updateHandleAppearance(PlaybackStateStore.uiState.value.phase)
                         },
@@ -438,12 +478,35 @@ class FloatingTriggerService : Service() {
         }
     }
 
+    /**
+     * 进入静止高亮跟读态时，把贴边耳片重新置顶到全屏静止浮层之上：
+     * 画面内轻点负责暂停/继续，边缘耳片始终可点并负责彻底停止退出。
+     */
+    private fun bringHandleToFrontOverOverlay() {
+        val view = handleView ?: return
+        val params = layoutParams ?: return
+        try {
+            windowManager.removeView(view)
+        } catch (_: Exception) {
+        }
+        view.setElevatedOverReadingOverlay(true)
+        view.visibility = View.VISIBLE
+        params.x = computeEdgeX(view.hitboxWidthPx, isOnRightEdge)
+        try {
+            windowManager.addView(view, params)
+            updateHandleAppearance(PlaybackStateStore.uiState.value.phase)
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "Failed elevating edge handle over reading overlay: ${e.message}")
+        }
+    }
+
     private fun updateHandleAppearance(phase: PlaybackPhase) {
         val view = handleView ?: return
         val handleState = when (phase) {
             PlaybackPhase.IDLE -> EdgeHandleState.IDLE
             PlaybackPhase.PREPARING -> EdgeHandleState.PREPARING
             PlaybackPhase.SPEAKING -> EdgeHandleState.SPEAKING
+            PlaybackPhase.PAUSED -> EdgeHandleState.PAUSED
         }
         view.setHandleState(handleState)
         view.setDockedOnRight(isOnRightEdge)
