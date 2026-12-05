@@ -3,6 +3,7 @@ package com.liweimin.ttsreader.service
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.os.Build
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -10,14 +11,15 @@ import android.widget.FrameLayout
 import android.widget.Toast
 import com.liweimin.ttsreader.core.AppLogger
 import com.liweimin.ttsreader.core.HighlightColorTheme
+import com.liweimin.ttsreader.core.InteractiveClause
 import com.liweimin.ttsreader.core.TextBox
 import com.liweimin.ttsreader.ui.RegionSelectionLayout
 
 /**
  * 全屏截屏悬浮层控制器：
- * - 框选阶段展示截屏画面供用户拖动选区；
- * - 若开启「朗读时静止画面并高亮跟读」，松手后保持画面静止并实时绘制当前朗读短句高亮；
- * - 轻点屏幕任意位置、返回手势或朗读结束时自动关闭并释放截屏 Bitmap。
+ * - 移除 FLAG_FULLSCREEN 并设置 fitInsetsTypes = 0，使静止画面与底层真实屏幕 1:1 像素重合（退出零抖动、不触发小米全屏手势拦截）；
+ * - 框选松手后原地保持画面静止，实时绘制短句高亮并支持分区暂停/「指哪读哪」双模式点读；
+ * - 返回手势、底部上滑回桌面、切多任务或息屏时自动彻底停止并释放截屏 Bitmap。
  */
 class RegionOverlayController(
     private val context: Context,
@@ -38,9 +40,12 @@ class RegionOverlayController(
         bitmap: Bitmap,
         keepFrozenAfterSelection: Boolean,
         highlightTheme: HighlightColorTheme,
+        initialActiveRectInBitmap: Rect? = null,
         onConfirmCrop: (cropped: Bitmap, cropLeft: Int, cropTop: Int) -> Unit,
         onEnterReadingMode: () -> Unit,
         onTogglePause: () -> Unit,
+        onTapClause: (Int) -> Unit,
+        onSwitchToManualSelect: () -> Unit = {},
         onStopReading: () -> Unit,
         onDismiss: () -> Unit,
     ) {
@@ -48,17 +53,16 @@ class RegionOverlayController(
         currentBitmap = bitmap
         onDismissCallback = onDismiss
         onStopReadingCallback = onStopReading
-        readingMode = false
+        readingMode = initialActiveRectInBitmap != null
 
         lateinit var layout: RegionSelectionLayout
         layout = RegionSelectionLayout(
             context = context,
             screenBitmap = bitmap,
             highlightTheme = highlightTheme,
+            initialActiveRectInBitmap = initialActiveRectInBitmap,
             onSelection = { cropped, cropLeft, cropTop ->
                 if (keepFrozenAfterSelection) {
-                    // 若用户框选了精确全屏，Bitmap.createBitmap 可能直接返回原 screenBitmap；
-                    // 此时复制一份独立副本给 OCR，确保 OCR 回收不影响正在显示的静止背景图。
                     val ocrBitmap = if (cropped === bitmap) {
                         cropped.copy(cropped.config ?: Bitmap.Config.ARGB_8888, false)
                     } else {
@@ -69,20 +73,37 @@ class RegionOverlayController(
                     onConfirmCrop(ocrBitmap, cropLeft, cropTop)
                     onEnterReadingMode()
                 } else {
-                    // 未开启静止高亮：沿用原有行为，松手即关闭遮罩，把选区交给后台朗读
                     dismiss(recycleBitmap = cropped !== bitmap)
                     onConfirmCrop(cropped, cropLeft, cropTop)
                 }
             },
             onCancel = { dismiss(recycleBitmap = true) },
             onTogglePause = {
+                if (readingMode) onTogglePause()
+            },
+            onTapClause = { idx ->
+                if (readingMode) onTapClause(idx)
+            },
+            onSwitchToManualSelect = {
                 if (readingMode) {
-                    onTogglePause()
+                    // 先把 readingMode 切为 false 再通知停止朗读，防止收到 IDLE 状态时误关闭当前静止截屏浮层
+                    readingMode = false
+                    layout.switchToManualSelectionMode()
+                    onSwitchToManualSelect()
                 }
             },
+            onStopReading = { stopReadingAndDismiss() },
         )
 
+        var gainedFocusOnce = false
         val root = object : FrameLayout(context) {
+            private val focusLostCheck = Runnable {
+                if (readingMode && !hasWindowFocus()) {
+                    AppLogger.i(TAG, "Reading overlay lost window focus (e.g. Home/Recents); stopping and dismissing.")
+                    stopReadingAndDismiss()
+                }
+            }
+
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
                     if (readingMode) {
@@ -93,6 +114,21 @@ class RegionOverlayController(
                     return true
                 }
                 return super.dispatchKeyEvent(event)
+            }
+
+            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                super.onWindowFocusChanged(hasWindowFocus)
+                removeCallbacks(focusLostCheck)
+                if (hasWindowFocus) {
+                    gainedFocusOnce = true
+                } else if (gainedFocusOnce && readingMode) {
+                    postDelayed(focusLostCheck, 180L)
+                }
+            }
+
+            override fun onDetachedFromWindow() {
+                removeCallbacks(focusLostCheck)
+                super.onDetachedFromWindow()
             }
         }.apply {
             isFocusable = true
@@ -111,11 +147,15 @@ class RegionOverlayController(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // 清空默认系统栏避让，彻底铺满真实物理屏幕（从状态栏顶到导航条底），消除退出时的纵向抖动与双导航栏
+                fitInsetsTypes = 0
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
@@ -126,7 +166,13 @@ class RegionOverlayController(
             overlayRoot = root
             selectionLayout = layout
             root.requestFocus()
-            AppLogger.i(TAG, "Full-screen region selection overlay shown (frozenHighlight=$keepFrozenAfterSelection).")
+            AppLogger.i(
+                TAG,
+                "Full-screen overlay shown (frozenHighlight=$keepFrozenAfterSelection, directFullScreen=${initialActiveRectInBitmap != null}).",
+            )
+            if (initialActiveRectInBitmap != null) {
+                onEnterReadingMode()
+            }
         } catch (e: Exception) {
             AppLogger.e(TAG, "Failed to show region selection overlay", e)
             dismiss()
@@ -137,6 +183,14 @@ class RegionOverlayController(
     fun updateReadingHighlight(boxes: List<TextBox>) {
         if (!readingMode) return
         selectionLayout?.updateHighlightBoxes(boxes)
+    }
+
+    fun updateInteractiveClauses(clauses: List<InteractiveClause>) {
+        selectionLayout?.updateInteractiveClauses(clauses)
+    }
+
+    fun updateOcrMorePending(pending: Boolean) {
+        selectionLayout?.updateOcrMorePending(pending)
     }
 
     fun updateReadingStatus(phase: PlaybackPhase, statusText: String) {

@@ -99,8 +99,8 @@ data class UserSettings(
     val enableReadHighlight: Boolean = true,
     val highlightColorTheme: HighlightColorTheme = HighlightColorTheme.CYAN,
     val maxChars: Int = 12000,
-    val floatingButtonYFraction: Float = 0.42f,
-    val floatingButtonOnRight: Boolean = true,
+    val floatingButtonYFraction: Float = 0.56f,
+    val floatingButtonOnRight: Boolean = false,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -117,6 +117,7 @@ class SettingsRepository(private val context: Context) {
         val MAX_CHARS = intPreferencesKey("max_chars")
         val FLOATING_Y_FRACTION = floatPreferencesKey("floating_y_fraction")
         val FLOATING_ON_RIGHT = booleanPreferencesKey("floating_on_right")
+        val FLOATING_POS_VERSION = intPreferencesKey("floating_pos_version")
     }
 
     val settingsFlow: Flow<UserSettings> = context.dataStore.data.map { prefs ->
@@ -161,10 +162,12 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit {
             it[Keys.FLOATING_Y_FRACTION] = yFraction.coerceIn(0.12f, 0.85f)
             it[Keys.FLOATING_ON_RIGHT] = onRight
+            it[Keys.FLOATING_POS_VERSION] = CURRENT_FLOATING_POS_VERSION
         }
     }
 
     private fun mapPreferences(prefs: Preferences): UserSettings {
+        val posMigrated = (prefs[Keys.FLOATING_POS_VERSION] ?: 1) >= CURRENT_FLOATING_POS_VERSION
         return UserSettings(
             engine = TtsEngineType.fromKey(prefs[Keys.ENGINE]),
             edgeVoice = prefs[Keys.EDGE_VOICE] ?: "zh-CN-XiaoxiaoNeural",
@@ -175,8 +178,22 @@ class SettingsRepository(private val context: Context) {
             enableReadHighlight = prefs[Keys.READ_HIGHLIGHT] ?: true,
             highlightColorTheme = HighlightColorTheme.fromKey(prefs[Keys.HIGHLIGHT_COLOR_THEME]),
             maxChars = (prefs[Keys.MAX_CHARS] ?: 12000).coerceIn(500, 30000),
-            floatingButtonYFraction = (prefs[Keys.FLOATING_Y_FRACTION] ?: 0.42f).coerceIn(0.12f, 0.85f),
-            floatingButtonOnRight = prefs[Keys.FLOATING_ON_RIGHT] ?: true,
+            floatingButtonYFraction = if (posMigrated) {
+                (prefs[Keys.FLOATING_Y_FRACTION] ?: DEFAULT_FLOATING_Y_FRACTION).coerceIn(0.12f, 0.85f)
+            } else {
+                DEFAULT_FLOATING_Y_FRACTION
+            },
+            floatingButtonOnRight = if (posMigrated) {
+                prefs[Keys.FLOATING_ON_RIGHT] ?: DEFAULT_FLOATING_ON_RIGHT
+            } else {
+                DEFAULT_FLOATING_ON_RIGHT
+            },
         )
+    }
+
+    companion object {
+        private const val CURRENT_FLOATING_POS_VERSION = 2
+        private const val DEFAULT_FLOATING_Y_FRACTION = 0.56f
+        private const val DEFAULT_FLOATING_ON_RIGHT = false
     }
 }

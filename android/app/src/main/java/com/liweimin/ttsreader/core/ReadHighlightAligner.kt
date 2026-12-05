@@ -162,8 +162,8 @@ object ReadHighlightAligner {
     }
 
     /**
-     * 结合 Edge-TTS WordBoundary 与音频总时长，为每个短句生成单调递增的时间轴：
-     * - 有 WordBoundary 时优先精确匹配各短句首词时间；
+     * 结合 Edge-TTS WordBoundary 与音频总时长，为每个短句生成单调递增且带精确结束时间的时间轴：
+     * - 有 WordBoundary 时优先精确匹配各短句首词开始时间与末词结束时间（单句点读绝不截字也不串下一句）；
      * - 遇到数字/缩写读音展开导致个别短句未直接命中时，按前后锚点插值补齐；
      * - 无 WordBoundary 时自动降级为基于时长与标点权重的平滑时间轴。
      */
@@ -172,32 +172,50 @@ object ReadHighlightAligner {
         clauses: List<HighlightClause>,
         wordBoundaries: List<WordTiming>,
         audioDurationMs: Long,
+        globalStartIndex: Int = 0,
     ): List<TimedHighlightCue> {
         val visibleClauses = clauses.filter { it.boxes.isNotEmpty() }
         if (visibleClauses.isEmpty()) return emptyList()
+        val totalMs = audioDurationMs.coerceAtLeast(300L)
         if (visibleClauses.size == 1) {
-            return listOf(TimedHighlightCue(startMs = 0L, boxes = visibleClauses.first().boxes))
+            return listOf(
+                TimedHighlightCue(
+                    startMs = 0L,
+                    endMs = totalMs,
+                    boxes = visibleClauses.first().boxes,
+                    globalClauseIndex = globalStartIndex,
+                )
+            )
         }
 
-        val totalMs = audioDurationMs.coerceAtLeast(300L)
         if (wordBoundaries.isEmpty()) {
-            return buildWeightedFallbackCues(visibleClauses, totalMs)
+            return buildWeightedFallbackCues(visibleClauses, totalMs, globalStartIndex)
         }
 
         val matchedWords = matchWordBoundariesToChunk(chunkText, wordBoundaries)
         if (matchedWords.isEmpty()) {
-            return buildWeightedFallbackCues(visibleClauses, totalMs)
+            return buildWeightedFallbackCues(visibleClauses, totalMs, globalStartIndex)
         }
 
         val clauseStartMs = LongArray(visibleClauses.size) { -1L }
+        val clauseLastWordEndMs = LongArray(visibleClauses.size) { -1L }
         var wordCursor = 0
         for ((idx, clause) in visibleClauses.withIndex()) {
             while (wordCursor < matchedWords.size && matchedWords[wordCursor].charPos < clause.startInChunk) {
                 wordCursor++
             }
-            if (wordCursor < matchedWords.size && matchedWords[wordCursor].charPos < clause.endInChunk) {
-                clauseStartMs[idx] = matchedWords[wordCursor].offsetMs
+            var firstFound = false
+            var scan = wordCursor
+            while (scan < matchedWords.size && matchedWords[scan].charPos < clause.endInChunk) {
+                val mw = matchedWords[scan]
+                if (!firstFound) {
+                    clauseStartMs[idx] = mw.offsetMs
+                    firstFound = true
+                }
+                clauseLastWordEndMs[idx] = maxOf(clauseLastWordEndMs[idx], mw.endMs)
+                scan++
             }
+            wordCursor = scan
         }
 
         // 首句立刻随音频开始点亮，消除开头 ~50ms 空白感
@@ -231,13 +249,40 @@ object ReadHighlightAligner {
             i = gapEnd
         }
 
-        // 保证时间轴严格非递减且不超过音频时长
-        val result = ArrayList<TimedHighlightCue>(visibleClauses.size)
+        // 保证开始时间严格非递减且不超过音频时长
+        val normalizedStarts = LongArray(visibleClauses.size)
         var lastMs = 0L
         for (idx in visibleClauses.indices) {
             val t = clauseStartMs[idx].coerceIn(lastMs, totalMs)
-            result.add(TimedHighlightCue(startMs = t, boxes = visibleClauses[idx].boxes))
+            normalizedStarts[idx] = t
             lastMs = t
+        }
+
+        // 计算每句精准结束时间：优先使用该句末词 endMs + 90ms 自然尾音，并严格钳制在下一句开始前 40ms 处
+        val result = ArrayList<TimedHighlightCue>(visibleClauses.size)
+        for (idx in visibleClauses.indices) {
+            val startMs = normalizedStarts[idx]
+            val nextStartMs = if (idx + 1 < visibleClauses.size) normalizedStarts[idx + 1] else totalMs
+            val maxSafeEnd = if (idx + 1 < visibleClauses.size) {
+                (nextStartMs - 40L).coerceAtLeast(startMs + 80L).coerceAtMost(nextStartMs)
+            } else {
+                totalMs
+            }
+            val rawWordEnd = clauseLastWordEndMs[idx]
+            val endMs = if (rawWordEnd > startMs) {
+                (rawWordEnd + 90L).coerceIn(startMs + 80L, maxSafeEnd.coerceAtLeast(startMs + 80L))
+            } else {
+                maxSafeEnd
+            }.coerceAtMost(totalMs)
+
+            result.add(
+                TimedHighlightCue(
+                    startMs = startMs,
+                    endMs = endMs,
+                    boxes = visibleClauses[idx].boxes,
+                    globalClauseIndex = globalStartIndex + idx,
+                )
+            )
         }
         return result
     }
@@ -318,14 +363,29 @@ object ReadHighlightAligner {
     private fun buildWeightedFallbackCues(
         clauses: List<HighlightClause>,
         totalMs: Long,
+        globalStartIndex: Int,
     ): List<TimedHighlightCue> {
         val weights = clauses.map { estimateClauseWeight(it.text) }
         val totalWeight = weights.sum().coerceAtLeast(1.0)
         var acc = 0.0
-        return clauses.mapIndexed { idx, clause ->
-            val startMs = if (idx == 0) 0L else (totalMs * (acc / totalWeight)).toLong().coerceIn(0L, totalMs)
+        val starts = LongArray(clauses.size) { idx ->
+            val s = if (idx == 0) 0L else (totalMs * (acc / totalWeight)).toLong().coerceIn(0L, totalMs)
             acc += weights[idx]
-            TimedHighlightCue(startMs = startMs, boxes = clause.boxes)
+            s
+        }
+        return clauses.mapIndexed { idx, clause ->
+            val startMs = starts[idx]
+            val endMs = if (idx + 1 < clauses.size) {
+                (starts[idx + 1] - 40L).coerceAtLeast(startMs + 80L).coerceAtMost(totalMs)
+            } else {
+                totalMs
+            }
+            TimedHighlightCue(
+                startMs = startMs,
+                endMs = endMs,
+                boxes = clause.boxes,
+                globalClauseIndex = globalStartIndex + idx,
+            )
         }
     }
 

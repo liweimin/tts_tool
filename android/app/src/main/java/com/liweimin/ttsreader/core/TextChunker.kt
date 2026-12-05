@@ -16,13 +16,13 @@ object TextChunker {
     private val hardDelimiters = setOf('。', '！', '？', '!', '?', '\n')
     private val softDelimiters = setOf('；', ';', '，', ',', '：', ':', '、')
 
-    fun split(text: String, firstChunkTarget: Int = 110, nextChunkTarget: Int = 320): List<String> =
+    fun split(text: String, firstChunkTarget: Int = 52, nextChunkTarget: Int = 300): List<String> =
         splitWithOffsets(text, firstChunkTarget, nextChunkTarget).map { it.text }
 
     fun splitWithOffsets(
         text: String,
-        firstChunkTarget: Int = 110,
-        nextChunkTarget: Int = 320,
+        firstChunkTarget: Int = 52,
+        nextChunkTarget: Int = 300,
     ): List<TextChunk> {
         var leadingTrim = 0
         while (leadingTrim < text.length && text[leadingTrim].isWhitespace()) leadingTrim++

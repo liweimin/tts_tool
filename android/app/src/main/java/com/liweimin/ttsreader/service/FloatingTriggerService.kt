@@ -4,10 +4,14 @@ import android.app.Activity
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
@@ -23,6 +27,7 @@ import androidx.core.content.ContextCompat
 import com.liweimin.ttsreader.R
 import com.liweimin.ttsreader.TtsReaderApp
 import com.liweimin.ttsreader.core.AppLogger
+import com.liweimin.ttsreader.core.ImageOcrHelper
 import com.liweimin.ttsreader.core.SettingsRepository
 import com.liweimin.ttsreader.ui.EdgeHandleState
 import com.liweimin.ttsreader.ui.EdgeHandleView
@@ -59,7 +64,19 @@ class FloatingTriggerService : Service() {
 
     private var screenWidth = 1080
     private var screenHeight = 2400
-    private var isOnRightEdge = true
+    private var isOnRightEdge = false
+    private var screenOffReceiverRegistered = false
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_OFF) return
+            if (regionOverlayController.isShowing()) {
+                AppLogger.i(TAG, "Screen turned off while overlay was active; stopping playback and releasing frozen screen.")
+                regionOverlayController.dismiss(recycleBitmap = true)
+                TtsPlaybackService.stop(this@FloatingTriggerService)
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -67,6 +84,16 @@ class FloatingTriggerService : Service() {
         settingsRepository = SettingsRepository(applicationContext)
         regionOverlayController = RegionOverlayController(this, windowManager)
         updateDisplayMetrics()
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                screenOffReceiver,
+                IntentFilter(Intent.ACTION_SCREEN_OFF),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            screenOffReceiverRegistered = true
+        } catch (_: Exception) {
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -132,6 +159,13 @@ class FloatingTriggerService : Service() {
         clearRenewInProgress()
 
         val shouldAutoCapture = action == ACTION_RENEW_AND_CAPTURE
+        // 开启耳片后 1 秒后台静默预热 PP-OCRv5 模型，让首次框选也具备热启动速度
+        if (!shouldAutoCapture) {
+            scope.launch(Dispatchers.Default) {
+                delay(1_000L)
+                ImageOcrHelper.prewarm(applicationContext)
+            }
+        }
         if (handleView == null) {
             scope.launch {
                 val settings = settingsRepository.getCurrent()
@@ -154,6 +188,13 @@ class FloatingTriggerService : Service() {
     }
 
     override fun onDestroy() {
+        if (screenOffReceiverRegistered) {
+            screenOffReceiverRegistered = false
+            try {
+                unregisterReceiver(screenOffReceiver)
+            } catch (_: Exception) {
+            }
+        }
         captureJob?.cancel()
         regionOverlayController.dismiss(recycleBitmap = true)
         screenCapturer?.release()
@@ -251,7 +292,11 @@ class FloatingTriggerService : Service() {
                 if (regionOverlayController.isInReadingMode()) {
                     if (state.phase == PlaybackPhase.IDLE) {
                         regionOverlayController.dismiss(recycleBitmap = true)
-                        if (state.statusText == "框选区域未识别到文字" || state.statusText == "框选识字失败") {
+                        if (state.statusText == "框选区域未识别到文字" ||
+                            state.statusText == "框选识字失败" ||
+                            state.statusText == "当前屏幕未识别到文字" ||
+                            state.statusText == "截屏识字失败"
+                        ) {
                             Toast.makeText(this@FloatingTriggerService, state.statusText, Toast.LENGTH_SHORT).show()
                         }
                     } else {
@@ -264,6 +309,20 @@ class FloatingTriggerService : Service() {
             PlaybackStateStore.highlightBoxes.collectLatest { boxes ->
                 if (regionOverlayController.isInReadingMode()) {
                     regionOverlayController.updateReadingHighlight(boxes)
+                }
+            }
+        }
+        scope.launch {
+            PlaybackStateStore.interactiveClauses.collectLatest { clauses ->
+                if (regionOverlayController.isInReadingMode()) {
+                    regionOverlayController.updateInteractiveClauses(clauses)
+                }
+            }
+        }
+        scope.launch {
+            PlaybackStateStore.ocrMorePending.collectLatest { pending ->
+                if (regionOverlayController.isInReadingMode()) {
+                    regionOverlayController.updateOcrMorePending(pending)
                 }
             }
         }
@@ -423,35 +482,7 @@ class FloatingTriggerService : Service() {
                     return@captureSingleFrame
                 }
                 if (bitmap != null) {
-                    regionOverlayController.show(
-                        bitmap = bitmap,
-                        keepFrozenAfterSelection = settings.enableReadHighlight,
-                        highlightTheme = settings.highlightColorTheme,
-                        onConfirmCrop = { cropped, cropLeft, cropTop ->
-                            TtsPlaybackService.speakBitmap(
-                                context = this@FloatingTriggerService,
-                                bitmap = cropped,
-                                cropLeft = cropLeft,
-                                cropTop = cropTop,
-                                trackHighlight = settings.enableReadHighlight,
-                                source = "框选朗读",
-                            )
-                        },
-                        onEnterReadingMode = {
-                            bringHandleToFrontOverOverlay()
-                        },
-                        onTogglePause = {
-                            TtsPlaybackService.togglePause(this@FloatingTriggerService)
-                        },
-                        onStopReading = {
-                            TtsPlaybackService.stop(this@FloatingTriggerService)
-                        },
-                        onDismiss = {
-                            handleView?.setElevatedOverReadingOverlay(false)
-                            handleView?.visibility = View.VISIBLE
-                            updateHandleAppearance(PlaybackStateStore.uiState.value.phase)
-                        },
-                    )
+                    startAutoScreenReading(bitmap, settings)
                 } else {
                     handleView?.visibility = View.VISIBLE
                     updateHandleAppearance(PlaybackStateStore.uiState.value.phase)
@@ -459,6 +490,97 @@ class FloatingTriggerService : Service() {
                 }
             }
         }
+    }
+
+    /**
+     * 合并后的极简默认流程：
+     * - 轻点耳片直接自动截取屏幕中间 80% 黄金阅读区（上下各自动留白 10%、左右微留 1.5%，避开状态栏、App 顶栏与底部输入框/导航栏）；
+     * - 立即进入 1:1 静止跟读态并两段式极速开读；若想手动精框局部，点右上角「框选」即可原地切回当前截屏自由拖框。
+     */
+    private fun startAutoScreenReading(bitmap: Bitmap, settings: com.liweimin.ttsreader.core.UserSettings) {
+        val cropLeft = (bitmap.width * AUTO_TRIM_HORIZONTAL_FRACTION).toInt().coerceIn(0, (bitmap.width / 8).coerceAtLeast(0))
+        val cropRight = (bitmap.width - cropLeft).coerceIn((cropLeft + 64).coerceAtMost(bitmap.width), bitmap.width)
+        val cropWidth = (cropRight - cropLeft).coerceAtLeast(1)
+        val cropTop = (bitmap.height * AUTO_TRIM_TOP_FRACTION).toInt().coerceIn(0, (bitmap.height - 64).coerceAtLeast(0))
+        val cropBottom = (bitmap.height * (1f - AUTO_TRIM_BOTTOM_FRACTION)).toInt()
+            .coerceIn((cropTop + 64).coerceAtMost(bitmap.height), bitmap.height)
+        val cropHeight = (cropBottom - cropTop).coerceAtLeast(1)
+        val activeRect = Rect(cropLeft, cropTop, cropRight, cropBottom)
+
+        val ocrCrop = try {
+            Bitmap.createBitmap(bitmap, cropLeft, cropTop, cropWidth, cropHeight)
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "Failed cropping auto screen reading region", e)
+            bitmap.recycle()
+            handleView?.visibility = View.VISIBLE
+            updateHandleAppearance(PlaybackStateStore.uiState.value.phase)
+            return
+        }
+
+        if (!settings.enableReadHighlight) {
+            if (ocrCrop !== bitmap && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+            handleView?.visibility = View.VISIBLE
+            updateHandleAppearance(PlaybackStateStore.uiState.value.phase)
+            TtsPlaybackService.speakBitmap(
+                context = this,
+                bitmap = ocrCrop,
+                cropLeft = cropLeft,
+                cropTop = cropTop,
+                trackHighlight = false,
+                source = "自动全屏朗读",
+            )
+            return
+        }
+
+        regionOverlayController.show(
+            bitmap = bitmap,
+            keepFrozenAfterSelection = true,
+            highlightTheme = settings.highlightColorTheme,
+            initialActiveRectInBitmap = activeRect,
+            onConfirmCrop = { cropped, manualCropLeft, manualCropTop ->
+                TtsPlaybackService.speakBitmap(
+                    context = this@FloatingTriggerService,
+                    bitmap = cropped,
+                    cropLeft = manualCropLeft,
+                    cropTop = manualCropTop,
+                    trackHighlight = true,
+                    source = "框选朗读",
+                )
+            },
+            onEnterReadingMode = {
+                bringHandleToFrontOverOverlay()
+            },
+            onTogglePause = {
+                TtsPlaybackService.togglePause(this@FloatingTriggerService)
+            },
+            onTapClause = { idx ->
+                TtsPlaybackService.tapClause(this@FloatingTriggerService, idx)
+            },
+            onSwitchToManualSelect = {
+                handleView?.setElevatedOverReadingOverlay(false)
+                handleView?.visibility = View.INVISIBLE
+                TtsPlaybackService.stop(this@FloatingTriggerService)
+            },
+            onStopReading = {
+                TtsPlaybackService.stop(this@FloatingTriggerService)
+            },
+            onDismiss = {
+                handleView?.setElevatedOverReadingOverlay(false)
+                handleView?.visibility = View.VISIBLE
+                updateHandleAppearance(PlaybackStateStore.uiState.value.phase)
+            },
+        )
+
+        TtsPlaybackService.speakBitmap(
+            context = this,
+            bitmap = ocrCrop,
+            cropLeft = cropLeft,
+            cropTop = cropTop,
+            trackHighlight = true,
+            source = "自动全屏朗读",
+        )
     }
 
     private fun requestInPlaceProjectionRenewal() {
@@ -549,6 +671,9 @@ class FloatingTriggerService : Service() {
     companion object {
         private const val TAG = "EdgeHandle"
         private const val NOTIFICATION_ID = 2002
+        private const val AUTO_TRIM_TOP_FRACTION = 0.10f
+        private const val AUTO_TRIM_BOTTOM_FRACTION = 0.10f
+        private const val AUTO_TRIM_HORIZONTAL_FRACTION = 0.015f
         const val ACTION_START = "com.liweimin.ttsreader.action.FLOATING_START"
         const val ACTION_RENEW_AND_CAPTURE = "com.liweimin.ttsreader.action.FLOATING_RENEW_AND_CAPTURE"
         const val ACTION_STOP = "com.liweimin.ttsreader.action.FLOATING_STOP"

@@ -178,11 +178,22 @@ class CoreLogicTest {
             WordTiming("咖啡", 3750L, 464L),
         )
 
-        val exactCues = ReadHighlightAligner.buildTimedCues(text, clauses, wordBoundaries, audioDurationMs = 4600L)
+        val exactCues = ReadHighlightAligner.buildTimedCues(
+            text,
+            clauses,
+            wordBoundaries,
+            audioDurationMs = 4600L,
+            globalStartIndex = 10,
+        )
         assertEquals(3, exactCues.size)
         assertEquals(0L, exactCues[0].startMs)
         assertEquals(1523L, exactCues[1].startMs)
         assertEquals(3083L, exactCues[2].startMs)
+        // 验证单句点读结束时间落在逗号停顿中：不截断末字(“好”结束于 1261ms)且不串入下句(“我们”始于 1523ms)
+        assertTrue(exactCues[0].endMs in 1261L..1483L)
+        assertTrue(exactCues[1].endMs in 2809L..3043L)
+        assertTrue(exactCues[2].endMs >= 4214L)
+        assertEquals(listOf(10, 11, 12), exactCues.map { it.globalClauseIndex })
 
         // 离线或无边界数据时自动降级为单调平滑时间轴
         val fallbackCues = ReadHighlightAligner.buildTimedCues(text, clauses, emptyList(), audioDurationMs = 4500L)
@@ -212,5 +223,46 @@ class CoreLogicTest {
         assertEquals(2, clauses.size)
         assertEquals(100f, clauses[0].boxes.first().top, 0.01f)
         assertEquals(200f, clauses[1].boxes.first().top, 0.01f)
+    }
+
+    @Test
+    fun ocrFormatterSeparatesLargeTitleAndShortHeadingFromBodyWithoutPunctuation() {
+        // 大标题（字高 44）+ 同字号小短标题（未排满）+ 正常跨行正文
+        val lines = listOf(
+            OcrTextFormatter.Line("大模型语音朗读体验升级", 20..64, 40..520),
+            OcrTextFormatter.Line("核心亮点", 82..110, 40..180),
+            OcrTextFormatter.Line("今天我们一起把屏幕上的正文连起来", 126..154, 40..640),
+            OcrTextFormatter.Line("流畅地读完，并且不会断在半句话里。", 170..198, 40..610),
+        )
+        val doc = OcrTextFormatter.joinScreenLinesWithBoxes(listOf(lines))
+        assertEquals(
+            "大模型语音朗读体验升级\n核心亮点\n今天我们一起把屏幕上的正文连起来流畅地读完，并且不会断在半句话里。",
+            doc.text,
+        )
+        assertEquals(doc.text.length, doc.charBoxes.size)
+    }
+
+    @Test
+    fun ocrFormatterStripsAiCitationsWhilePreservingNormalNumbersAndBoxes() {
+        val lines = listOf(
+            OcrTextFormatter.Line("这个方案在 2026年 非常有效。1", 100..130, 40..620),
+            OcrTextFormatter.Line("根据研究[1,2]和报告【3】显示，性能提升了 3.14 倍¹²，结论很稳①。", 145..175, 40..660),
+            OcrTextFormatter.Line("① 第一点：iPhone 16 支持完整混音。", 195..225, 40..600),
+        )
+        val doc = OcrTextFormatter.joinScreenLinesWithBoxes(listOf(lines))
+        assertEquals(
+            "这个方案在 2026年非常有效。根据研究和报告显示，性能提升了 3.14 倍，结论很稳。\n① 第一点：iPhone 16 支持完整混音。",
+            doc.text,
+        )
+        assertEquals(doc.text.length, doc.charBoxes.size)
+        assertTrue(doc.charBoxes.filterNotNull().isNotEmpty())
+    }
+
+    @Test
+    fun ocrFormatterProtectsDecimalAndAbbreviationAtLineEnd() {
+        assertFalse(OcrTextFormatter.endsWithRealSentencePunct("当前版本升级到 v0.3.5"))
+        assertFalse(OcrTextFormatter.endsWithRealSentencePunct("请参考 Mr."))
+        assertTrue(OcrTextFormatter.endsWithRealSentencePunct("这是一句完整的话。"))
+        assertTrue(OcrTextFormatter.endsWithRealSentencePunct("“真的吗？”"))
     }
 }

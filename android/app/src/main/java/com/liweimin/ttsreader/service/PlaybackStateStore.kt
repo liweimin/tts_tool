@@ -1,6 +1,7 @@
 package com.liweimin.ttsreader.service
 
 import android.graphics.Bitmap
+import com.liweimin.ttsreader.core.InteractiveClause
 import com.liweimin.ttsreader.core.TextBox
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -39,6 +40,12 @@ object PlaybackStateStore {
     private val _highlightBoxes = MutableStateFlow<List<TextBox>>(emptyList())
     val highlightBoxes: StateFlow<List<TextBox>> = _highlightBoxes.asStateFlow()
 
+    private val _interactiveClauses = MutableStateFlow<List<InteractiveClause>>(emptyList())
+    val interactiveClauses: StateFlow<List<InteractiveClause>> = _interactiveClauses.asStateFlow()
+
+    private val _ocrMorePending = MutableStateFlow(false)
+    val ocrMorePending: StateFlow<Boolean> = _ocrMorePending.asStateFlow()
+
     private val bitmapLock = Any()
     private var pendingOcrRequest: PendingOcrRequest? = null
 
@@ -54,9 +61,27 @@ object PlaybackStateStore {
         _highlightBoxes.value = boxes
     }
 
+    fun updateInteractiveClauses(clauses: List<InteractiveClause>) {
+        _interactiveClauses.value = clauses
+    }
+
+    fun setOcrMorePending(pending: Boolean) {
+        _ocrMorePending.value = pending
+    }
+
     fun clearHighlightBoxes() {
         if (_highlightBoxes.value.isNotEmpty()) {
             _highlightBoxes.value = emptyList()
+        }
+    }
+
+    fun clearReadingSessionData() {
+        clearHighlightBoxes()
+        if (_interactiveClauses.value.isNotEmpty()) {
+            _interactiveClauses.value = emptyList()
+        }
+        if (_ocrMorePending.value) {
+            _ocrMorePending.value = false
         }
     }
 

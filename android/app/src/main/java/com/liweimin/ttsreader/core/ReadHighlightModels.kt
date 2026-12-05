@@ -69,8 +69,19 @@ data class HighlightClause(
     val boxes: List<TextBox>,
 )
 
-/** 带精确触发时间点的高亮帧。 */
+/** 供静止画面「指哪读哪」点选命中的全局短句索引。 */
+data class InteractiveClause(
+    val globalIndex: Int,
+    val chunkIndex: Int,
+    val clauseIndexInChunk: Int,
+    val text: String,
+    val boxes: List<TextBox>,
+)
+
+/** 带精确起止时间点的高亮帧（支持顺序跟读与单句点读自动停住）。 */
 data class TimedHighlightCue(
     val startMs: Long,
+    val endMs: Long,
     val boxes: List<TextBox>,
+    val globalClauseIndex: Int = -1,
 )

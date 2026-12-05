@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -23,9 +24,9 @@ import kotlin.coroutines.resumeWithException
 
 /**
  * 音频播放管理器：
- * - 默认 MIX 模式完全不申请音频焦点，确保与网易云/QQ音乐/Spotify 等后台音乐并行播放且不中断；
- * - 支持独立朗读音量滑块（播放过程中实时生效）；
- * - 支持暂停 / 继续 / 立即打断；
+ * - 默认 MIX 模式不申请音频焦点，与后台音乐无缝混音；
+ * - 支持毫秒级暂停/继续、片内实时跳转连读（「指哪读哪」顺序模式）与单句点读自动停住；
+ * - 事件驱动高亮调度（零高频轮询、极低耗电）；
  * - 内置 Android 原生 TextToSpeech 离线无缝降级。
  */
 class AudioPlaybackManager(private val context: Context) {
@@ -34,11 +35,22 @@ class AudioPlaybackManager(private val context: Context) {
         private const val TAG = "AudioPlayer"
     }
 
+    enum class LocalTtsResult {
+        COMPLETED,
+        INTERRUPTED,
+    }
+
+    enum class Mp3PlayResult {
+        COMPLETED,
+        INTERRUPTED_FOR_JUMP,
+    }
+
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val playerLock = Any()
 
     private var mediaPlayer: MediaPlayer? = null
     private var currentTempFile: File? = null
+    private var activePlayCont: CancellableContinuation<Mp3PlayResult>? = null
     private var activeFocusRequest: AudioFocusRequest? = null
 
     @Volatile
@@ -47,21 +59,20 @@ class AudioPlaybackManager(private val context: Context) {
     @Volatile
     private var paused: Boolean = false
 
-    enum class LocalTtsResult {
-        COMPLETED,
-        PAUSED,
-    }
-
     private var localTts: TextToSpeech? = null
     private val localTtsReady = CompletableDeferred<Boolean>()
     private val ttsListeners = mutableMapOf<String, CompletableDeferred<LocalTtsResult>>()
     private val ttsRangeListeners = mutableMapOf<String, (Int, Int) -> Unit>()
     private var activeLocalUtteranceId: String? = null
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeCueRunnable: Runnable? = null
+    private var activeAuditionRunnable: Runnable? = null
     private var activeCuePlayer: MediaPlayer? = null
     private var activeCues: List<TimedHighlightCue> = emptyList()
-    private var activeCueCallback: ((List<TextBox>) -> Unit)? = null
+    private var activeCueCallback: ((TimedHighlightCue) -> Unit)? = null
+    private var activeAuditionFinishedCallback: ((TimedHighlightCue) -> Unit)? = null
+    private var activeSingleAuditionCue: TimedHighlightCue? = null
 
     init {
         initLocalTts()
@@ -151,7 +162,6 @@ class AudioPlaybackManager(private val context: Context) {
     fun acquireAudioFocusIfNeeded(mode: AudioFocusMode) {
         abandonAudioFocus()
         if (mode == AudioFocusMode.MIX) {
-            // 关键：MIX 模式下不向系统申请音频焦点，后台音乐绝对不会被暂停或压低
             return
         }
         val focusGain = when (mode) {
@@ -163,7 +173,7 @@ class AudioPlaybackManager(private val context: Context) {
             .setAudioAttributes(buildAudioAttributes())
             .setWillPauseWhenDucked(false)
             .setAcceptsDelayedFocusGain(false)
-            .setOnAudioFocusChangeListener { /* 不因短暂焦点变化中止混音朗读 */ }
+            .setOnAudioFocusChangeListener { }
             .build()
 
         val result = audioManager.requestAudioFocus(request)
@@ -185,16 +195,16 @@ class AudioPlaybackManager(private val context: Context) {
         synchronized(playerLock) {
             val mp = mediaPlayer ?: return false
             return try {
+                cancelCueScheduler()
+                cancelAuditionScheduler()
+                activeSingleAuditionCue = null
                 if (!paused) {
                     if (mp.isPlaying) {
                         mp.pause()
                     }
                     paused = true
-                    cancelCueScheduler()
-                    true
-                } else {
-                    true
                 }
+                true
             } catch (_: Exception) {
                 false
             }
@@ -204,12 +214,14 @@ class AudioPlaybackManager(private val context: Context) {
     fun resume(): Boolean {
         var resumePlayer: MediaPlayer? = null
         var resumeCues: List<TimedHighlightCue> = emptyList()
-        var resumeCallback: ((List<TextBox>) -> Unit)? = null
+        var resumeCallback: ((TimedHighlightCue) -> Unit)? = null
 
         val resumed = synchronized(playerLock) {
             val mp = mediaPlayer ?: return false
             try {
-                if (paused) {
+                cancelAuditionScheduler()
+                activeSingleAuditionCue = null
+                if (paused || !mp.isPlaying) {
                     mp.start()
                     paused = false
                     if (activeCuePlayer === mp && activeCues.isNotEmpty() && activeCueCallback != null) {
@@ -234,8 +246,139 @@ class AudioPlaybackManager(private val context: Context) {
         return resumed
     }
 
-    /** 离线本地 TTS 无原生暂停接口：中止当前发声并标记为 PAUSED，交由上层从当前短句续播。 */
-    fun pauseLocalTts(): Boolean {
+    /**
+     * 片内零延迟跳转顺序连读（若目标句在当前已加载的 MP3 片中，直接 seekTo 无需重载文件或网络请求）。
+     */
+    fun seekToCueContinuous(globalClauseIndex: Int): Boolean {
+        var targetPlayer: MediaPlayer? = null
+        var targetCues: List<TimedHighlightCue> = emptyList()
+        var targetCb: ((TimedHighlightCue) -> Unit)? = null
+        var matchedCue: TimedHighlightCue? = null
+
+        val ok = synchronized(playerLock) {
+            val mp = mediaPlayer ?: return false
+            if (activeCuePlayer !== mp) return false
+            val cue = activeCues.firstOrNull { it.globalClauseIndex == globalClauseIndex } ?: return false
+            try {
+                cancelCueScheduler()
+                cancelAuditionScheduler()
+                activeSingleAuditionCue = null
+                paused = false
+                mp.seekTo(cue.startMs.toInt().coerceAtLeast(0))
+                if (!mp.isPlaying) {
+                    mp.start()
+                }
+                targetPlayer = mp
+                targetCues = activeCues
+                targetCb = activeCueCallback
+                matchedCue = cue
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        val p = targetPlayer
+        val cb = targetCb
+        val cue = matchedCue
+        if (ok && p != null && cb != null && cue != null) {
+            mainHandler.post { cb(cue) }
+            startEventDrivenCueScheduler(p, targetCues, cb)
+        }
+        return ok
+    }
+
+    /**
+     * 片内零延迟单句点读：只播放目标短句 [startMs .. endMs]，读完自动暂停并保留该句高亮，不往下顺读。
+     */
+    fun playSingleCueOnCurrentPlayer(globalClauseIndex: Int): Boolean {
+        var targetPlayer: MediaPlayer? = null
+        var targetCue: TimedHighlightCue? = null
+        var cueCb: ((TimedHighlightCue) -> Unit)? = null
+        var doneCb: ((TimedHighlightCue) -> Unit)? = null
+
+        val ok = synchronized(playerLock) {
+            val mp = mediaPlayer ?: return false
+            if (activeCuePlayer !== mp) return false
+            val cue = activeCues.firstOrNull { it.globalClauseIndex == globalClauseIndex } ?: return false
+            try {
+                cancelCueScheduler()
+                cancelAuditionScheduler()
+                paused = false
+                activeSingleAuditionCue = cue
+                mp.seekTo(cue.startMs.toInt().coerceAtLeast(0))
+                if (!mp.isPlaying) {
+                    mp.start()
+                }
+                targetPlayer = mp
+                targetCue = cue
+                cueCb = activeCueCallback
+                doneCb = activeAuditionFinishedCallback
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        val p = targetPlayer
+        val cue = targetCue
+        if (ok && p != null && cue != null) {
+            cueCb?.let { cb -> mainHandler.post { cb(cue) } }
+            startSingleAuditionStopScheduler(p, cue, doneCb)
+        }
+        return ok
+    }
+
+    /** 若当前正在单句点读中途，用户点击选区外恢复顺序连读，无缝撤掉单句停止定时器并接续往下读。 */
+    fun promoteSingleAuditionToContinuous(): Boolean {
+        var targetPlayer: MediaPlayer? = null
+        var targetCues: List<TimedHighlightCue> = emptyList()
+        var targetCb: ((TimedHighlightCue) -> Unit)? = null
+
+        val promoted = synchronized(playerLock) {
+            val mp = mediaPlayer ?: return false
+            if (activeSingleAuditionCue == null) return false
+            try {
+                cancelAuditionScheduler()
+                activeSingleAuditionCue = null
+                paused = false
+                if (!mp.isPlaying) {
+                    mp.start()
+                }
+                targetPlayer = mp
+                targetCues = activeCues
+                targetCb = activeCueCallback
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        val p = targetPlayer
+        val cb = targetCb
+        if (promoted && p != null && cb != null && targetCues.isNotEmpty()) {
+            startEventDrivenCueScheduler(p, targetCues, cb)
+        }
+        return promoted
+    }
+
+    /** 中断当前 MP3 分片播放以便切换至其他分片（不抛异常、不终止整次朗读会话）。 */
+    fun interruptCurrentChunkForJump() {
+        val contToResume: CancellableContinuation<Mp3PlayResult>?
+        synchronized(playerLock) {
+            contToResume = activePlayCont
+            activePlayCont = null
+            paused = false
+            releaseMediaPlayerLocked()
+        }
+        clearCueState()
+        if (contToResume != null && contToResume.isActive) {
+            contToResume.resume(Mp3PlayResult.INTERRUPTED_FOR_JUMP)
+        }
+    }
+
+    /** 中断当前本地 TTS 发声以便暂停或跳句。 */
+    fun interruptLocalTts(): Boolean {
         val deferred = synchronized(ttsListeners) {
             val id = activeLocalUtteranceId ?: return false
             activeLocalUtteranceId = null
@@ -246,13 +389,14 @@ class AudioPlaybackManager(private val context: Context) {
             localTts?.stop()
         } catch (_: Exception) {
         }
-        deferred.complete(LocalTtsResult.PAUSED)
+        deferred.complete(LocalTtsResult.INTERRUPTED)
         return true
     }
 
     fun stopCurrentPlayback() {
         paused = false
         synchronized(playerLock) {
+            activePlayCont = null
             releaseMediaPlayerLocked()
         }
         try {
@@ -271,9 +415,12 @@ class AudioPlaybackManager(private val context: Context) {
     suspend fun playMp3Bytes(
         mp3Bytes: ByteArray,
         volume: Float,
+        startCueIndex: Int = 0,
+        singleCueOnly: Boolean = false,
         buildTimeline: ((durationMs: Long) -> List<TimedHighlightCue>)? = null,
-        onHighlightBoxes: ((List<TextBox>) -> Unit)? = null,
-    ) = withContext(Dispatchers.IO) {
+        onCueChanged: ((TimedHighlightCue) -> Unit)? = null,
+        onSingleAuditionFinished: ((TimedHighlightCue) -> Unit)? = null,
+    ): Mp3PlayResult = withContext(Dispatchers.IO) {
         currentVolume = volume.coerceIn(0.05f, 1.0f)
         val cacheDir = File(context.cacheDir, "tts_audio").apply { if (!exists()) mkdirs() }
         val tempFile = File(cacheDir, "chunk_${System.nanoTime()}.mp3")
@@ -286,7 +433,9 @@ class AudioPlaybackManager(private val context: Context) {
                     releaseMediaPlayerLocked()
                     mediaPlayer = mp
                     currentTempFile = tempFile
+                    activePlayCont = cont
                     paused = false
+                    activeSingleAuditionCue = null
                 }
 
                 try {
@@ -301,41 +450,80 @@ class AudioPlaybackManager(private val context: Context) {
                         }
                         player.setVolume(currentVolume, currentVolume)
                         val durationMs = runCatching { player.duration.toLong() }.getOrDefault(0L)
-                        val cues = if (buildTimeline != null && onHighlightBoxes != null) {
-                            buildTimeline(durationMs)
-                        } else {
-                            emptyList()
-                        }
-                        val startImmediately = synchronized(playerLock) {
+                        val cues = if (buildTimeline != null) buildTimeline(durationMs) else emptyList()
+                        val initialCue = cues.getOrNull(startCueIndex.coerceIn(0, (cues.size - 1).coerceAtLeast(0)))
+
+                        val startContinuous: Boolean
+                        val auditionCue: TimedHighlightCue?
+                        synchronized(playerLock) {
                             activeCuePlayer = player
                             activeCues = cues
-                            activeCueCallback = onHighlightBoxes
-                            !paused
+                            activeCueCallback = onCueChanged
+                            activeAuditionFinishedCallback = onSingleAuditionFinished
+                            if (singleCueOnly && initialCue != null) {
+                                activeSingleAuditionCue = initialCue
+                                auditionCue = initialCue
+                                startContinuous = false
+                            } else {
+                                activeSingleAuditionCue = null
+                                auditionCue = null
+                                startContinuous = !paused
+                            }
                         }
-                        if (startImmediately) {
+
+                        if (auditionCue != null) {
+                            if (auditionCue.startMs > 0L) {
+                                runCatching { player.seekTo(auditionCue.startMs.toInt()) }
+                            }
                             player.start()
-                            if (cues.isNotEmpty() && onHighlightBoxes != null) {
-                                startEventDrivenCueScheduler(player, cues, onHighlightBoxes)
+                            onCueChanged?.let { cb -> mainHandler.post { cb(auditionCue) } }
+                            startSingleAuditionStopScheduler(player, auditionCue, onSingleAuditionFinished)
+                        } else if (startContinuous) {
+                            if (initialCue != null && initialCue.startMs > 0L) {
+                                runCatching { player.seekTo(initialCue.startMs.toInt()) }
                             }
-                        } else if (cues.isNotEmpty() && onHighlightBoxes != null) {
-                            mainHandler.post { onHighlightBoxes(cues.first().boxes) }
+                            player.start()
+                            if (cues.isNotEmpty() && onCueChanged != null) {
+                                initialCue?.let { cue -> mainHandler.post { onCueChanged(cue) } }
+                                startEventDrivenCueScheduler(player, cues, onCueChanged)
+                            }
+                        } else if (initialCue != null && onCueChanged != null) {
+                            if (initialCue.startMs > 0L) {
+                                runCatching { player.seekTo(initialCue.startMs.toInt()) }
+                            }
+                            mainHandler.post { onCueChanged(initialCue) }
                         }
                     }
+
                     mp.setOnCompletionListener {
-                        clearCueState()
+                        // 若正处于单句点读最后一句，播放完毕不应关闭整片与退出浮层，而是停留在暂停态等待再次点选
+                        val finishedAuditionCue: TimedHighlightCue?
+                        val auditionDoneCb: ((TimedHighlightCue) -> Unit)?
                         synchronized(playerLock) {
-                            if (mediaPlayer === mp) {
-                                releaseMediaPlayerLocked()
+                            finishedAuditionCue = activeSingleAuditionCue
+                            auditionDoneCb = activeAuditionFinishedCallback
+                            if (finishedAuditionCue != null) {
+                                activeSingleAuditionCue = null
+                                paused = true
+                                cancelAuditionScheduler()
+                            } else {
+                                if (activePlayCont === cont) activePlayCont = null
+                                if (mediaPlayer === mp) releaseMediaPlayerLocked()
                             }
                         }
-                        if (cont.isActive) cont.resume(Unit)
+                        if (finishedAuditionCue != null) {
+                            auditionDoneCb?.let { cb -> mainHandler.post { cb(finishedAuditionCue) } }
+                        } else {
+                            clearCueState()
+                            if (cont.isActive) cont.resume(Mp3PlayResult.COMPLETED)
+                        }
                     }
+
                     mp.setOnErrorListener { _, what, extra ->
                         clearCueState()
                         synchronized(playerLock) {
-                            if (mediaPlayer === mp) {
-                                releaseMediaPlayerLocked()
-                            }
+                            if (activePlayCont === cont) activePlayCont = null
+                            if (mediaPlayer === mp) releaseMediaPlayerLocked()
                         }
                         if (cont.isActive) {
                             cont.resumeWithException(IllegalStateException("MediaPlayer error what=$what extra=$extra"))
@@ -347,6 +535,7 @@ class AudioPlaybackManager(private val context: Context) {
                 } catch (e: Exception) {
                     clearCueState()
                     synchronized(playerLock) {
+                        if (activePlayCont === cont) activePlayCont = null
                         if (mediaPlayer === mp) {
                             releaseMediaPlayerLocked()
                         } else {
@@ -362,9 +551,8 @@ class AudioPlaybackManager(private val context: Context) {
                 cont.invokeOnCancellation {
                     clearCueState()
                     synchronized(playerLock) {
-                        if (mediaPlayer === mp) {
-                            releaseMediaPlayerLocked()
-                        }
+                        if (activePlayCont === cont) activePlayCont = null
+                        if (mediaPlayer === mp) releaseMediaPlayerLocked()
                     }
                 }
             }
@@ -377,15 +565,11 @@ class AudioPlaybackManager(private val context: Context) {
         }
     }
 
-    /**
-     * 事件驱动（零高频轮询）高亮调度器：
-     * 每次仅按“下一短句开始时间 - MediaPlayer 实际进度”精确 postDelayed 唤醒一次，
-     * 避免 60fps 轮询耗电，同时用真实音频时钟防漂移；暂停期间彻底停用定时器。
-     */
+    /** 事件驱动顺序跟读调度器（零高频轮询、实时音频时钟防漂移）。 */
     private fun startEventDrivenCueScheduler(
         player: MediaPlayer,
         cues: List<TimedHighlightCue>,
-        onHighlightBoxes: (List<TextBox>) -> Unit,
+        onCueChanged: (TimedHighlightCue) -> Unit,
     ) {
         cancelCueScheduler()
         if (cues.isEmpty()) return
@@ -395,7 +579,7 @@ class AudioPlaybackManager(private val context: Context) {
             override fun run() {
                 if (activeCueRunnable !== this) return
                 val posMs = synchronized(playerLock) {
-                    if (mediaPlayer !== player || paused) return
+                    if (mediaPlayer !== player || paused || activeSingleAuditionCue != null) return
                     runCatching { player.currentPosition.toLong() }.getOrDefault(-1L)
                 }
                 if (posMs < 0L) return
@@ -410,7 +594,7 @@ class AudioPlaybackManager(private val context: Context) {
                 }
                 if (currentIdx != lastEmittedIdx) {
                     lastEmittedIdx = currentIdx
-                    onHighlightBoxes(cues[currentIdx].boxes)
+                    onCueChanged(cues[currentIdx])
                 }
 
                 val nextIdx = currentIdx + 1
@@ -425,6 +609,47 @@ class AudioPlaybackManager(private val context: Context) {
         mainHandler.post(tick)
     }
 
+    /** 单句点读精准停止调度器：到该句 endMs 立刻暂停 MediaPlayer 并保留高亮，不串到下一句。 */
+    private fun startSingleAuditionStopScheduler(
+        player: MediaPlayer,
+        cue: TimedHighlightCue,
+        onFinished: ((TimedHighlightCue) -> Unit)?,
+    ) {
+        cancelAuditionScheduler()
+        val stopTick = object : Runnable {
+            override fun run() {
+                if (activeAuditionRunnable !== this) return
+                val posMs = synchronized(playerLock) {
+                    if (mediaPlayer !== player || activeSingleAuditionCue !== cue) return
+                    runCatching { player.currentPosition.toLong() }.getOrDefault(-1L)
+                }
+                if (posMs < 0L) return
+
+                val remaining = cue.endMs - posMs
+                if (remaining <= 22L) {
+                    val didPause = synchronized(playerLock) {
+                        if (mediaPlayer !== player || activeSingleAuditionCue !== cue) return
+                        activeSingleAuditionCue = null
+                        paused = true
+                        runCatching {
+                            if (player.isPlaying) player.pause()
+                        }
+                        true
+                    }
+                    activeAuditionRunnable = null
+                    if (didPause) {
+                        onFinished?.invoke(cue)
+                    }
+                } else {
+                    mainHandler.postDelayed(this, remaining.coerceIn(20L, 1_500L))
+                }
+            }
+        }
+        activeAuditionRunnable = stopTick
+        val initialDelay = (cue.endMs - cue.startMs).coerceIn(40L, 1_500L)
+        mainHandler.postDelayed(stopTick, initialDelay)
+    }
+
     private fun cancelCueScheduler() {
         val runnable = activeCueRunnable
         activeCueRunnable = null
@@ -433,12 +658,23 @@ class AudioPlaybackManager(private val context: Context) {
         }
     }
 
+    private fun cancelAuditionScheduler() {
+        val runnable = activeAuditionRunnable
+        activeAuditionRunnable = null
+        if (runnable != null) {
+            mainHandler.removeCallbacks(runnable)
+        }
+    }
+
     private fun clearCueState() {
         cancelCueScheduler()
+        cancelAuditionScheduler()
         synchronized(playerLock) {
             activeCuePlayer = null
             activeCues = emptyList()
             activeCueCallback = null
+            activeAuditionFinishedCallback = null
+            activeSingleAuditionCue = null
         }
     }
 
@@ -480,7 +716,6 @@ class AudioPlaybackManager(private val context: Context) {
             throw IllegalStateException("本地语音引擎启动失败，请检查系统文字转语音设置")
         }
 
-        // 按文本长度设置兜底超时，避免底层不发 onDone/onError 时协程永久挂起
         val timeoutMs = ((text.length * 450L) / speechRate.coerceAtLeast(0.6f)).toLong().coerceIn(15_000L, 90_000L)
         return try {
             val result = withTimeoutOrNull(timeoutMs) {

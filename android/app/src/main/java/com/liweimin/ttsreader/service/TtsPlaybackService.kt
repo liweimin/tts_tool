@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -19,6 +21,7 @@ import com.liweimin.ttsreader.core.AudioPlaybackManager
 import com.liweimin.ttsreader.core.EdgeTtsClient
 import com.liweimin.ttsreader.core.HighlightClause
 import com.liweimin.ttsreader.core.ImageOcrHelper
+import com.liweimin.ttsreader.core.InteractiveClause
 import com.liweimin.ttsreader.core.OcrDocument
 import com.liweimin.ttsreader.core.ReadHighlightAligner
 import com.liweimin.ttsreader.core.SettingsRepository
@@ -29,12 +32,12 @@ import com.liweimin.ttsreader.core.UserSettings
 import com.liweimin.ttsreader.core.WordTiming
 import com.liweimin.ttsreader.ui.MainActivity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -45,10 +48,13 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 极简语音合成与混音播放前台服务：
+ * 语音合成与混音播放前台服务：
  * - 接收框选裁剪后的内存 Bitmap → 本地 PP-OCRv5 识别（含逐字符屏幕坐标）→ 智能中英判断/译读 → Edge-TTS 混音播报；
- * - 同步下发短句级高亮坐标，驱动静止截屏浮层实时跟读高亮；
- * - 支持设置页音色试听；任何时刻轻点屏幕/耳片即可立刻停止关闭。
+ * - 无网环境 0ms 秒切本地离线 TTS；
+ * - 支持静止画面「指哪读哪」双模式：
+ *   - 顺序播放中点任意句 → 立即跳到该句继续往后顺读；
+ *   - 暂停状态中点任意句 → 单句点读该句，读完自动停住留在暂停态；再点外侧继续则从下一句接着往后顺读；
+ * - 暂停超 5 分钟自动清理兜底，防内存残留。
  */
 class TtsPlaybackService : Service() {
 
@@ -58,20 +64,121 @@ class TtsPlaybackService : Service() {
 
     private val generationCounter = AtomicLong(0L)
     private var currentJob: Job? = null
+    private var pauseTimeoutJob: Job? = null
+
     private val pausedFlow = MutableStateFlow(false)
+    private val commandVersion = MutableStateFlow(0L)
+
     @Volatile
     private var statusBeforePause: String = "正在朗读"
 
     @Volatile
+    private var activeGlobalClauses: List<InteractiveClause> = emptyList()
+
+    @Volatile
+    private var currentActiveClauseIndex: Int = -1
+
+    @Volatile
+    private var lastAuditionedClauseIndex: Int = -1
+
+    @Volatile
+    private var pendingJump: JumpRequest? = null
+
+    @Volatile
     private var latestSettings: UserSettings = UserSettings()
 
-    private data class SynthesizedChunk(
-        val index: Int,
-        val text: String,
-        val clauses: List<HighlightClause>,
-        val mp3Bytes: ByteArray?,
-        val wordBoundaries: List<WordTiming>,
+    private data class JumpRequest(
+        val globalClauseIndex: Int,
+        val continuous: Boolean,
     )
+
+    private data class ChunkEntry(
+        val chunk: TextChunker.TextChunk,
+        val clauses: List<HighlightClause>,
+        val globalStartIndex: Int,
+    )
+
+    private class DynamicPlaylist(
+        val useEdgeEngine: Boolean,
+        val requestBoundaries: Boolean,
+    ) {
+        private val lock = Any()
+        private val entries = mutableListOf<ChunkEntry>()
+        private val synthesisJobs = mutableListOf<CompletableDeferred<SynthesizedChunk>?>()
+        private val globalClauses = mutableListOf<InteractiveClause>()
+        val isComplete = AtomicBoolean(false)
+
+        fun appendStage(
+            chunks: List<TextChunker.TextChunk>,
+            activeDoc: OcrDocument?,
+        ): List<InteractiveClause> = synchronized(lock) {
+            for (chunk in chunks) {
+                val chunkIdx = entries.size
+                val globalStart = globalClauses.size
+                val visible = if (activeDoc != null) {
+                    ReadHighlightAligner.buildClausesForChunk(activeDoc, chunk.text, chunk.startOffset)
+                        .filter { it.boxes.isNotEmpty() }
+                } else {
+                    emptyList()
+                }
+                entries.add(ChunkEntry(chunk, visible, globalStart))
+                synthesisJobs.add(null)
+                for ((localIdx, clause) in visible.withIndex()) {
+                    globalClauses.add(
+                        InteractiveClause(
+                            globalIndex = globalClauses.size,
+                            chunkIndex = chunkIdx,
+                            clauseIndexInChunk = localIdx,
+                            text = clause.text,
+                            boxes = clause.boxes,
+                        )
+                    )
+                }
+            }
+            globalClauses.toList()
+        }
+
+        fun size(): Int = synchronized(lock) { entries.size }
+
+        fun getOrNull(index: Int): ChunkEntry? = synchronized(lock) { entries.getOrNull(index) }
+
+        fun getOrStartSynthesis(
+            idx: Int,
+            scope: CoroutineScope,
+            voiceId: String,
+            speechRate: Float,
+            isOnline: () -> Boolean,
+        ): CompletableDeferred<SynthesizedChunk>? = synchronized(lock) {
+            if (idx !in entries.indices) return null
+            synthesisJobs[idx]?.let { return it }
+            val chunkText = entries[idx].chunk.text
+            val deferred = CompletableDeferred<SynthesizedChunk>()
+            synthesisJobs[idx] = deferred
+            scope.launch(Dispatchers.IO) {
+                val result = try {
+                    if (!useEdgeEngine || !isOnline()) {
+                        SynthesizedChunk(null, emptyList())
+                    } else {
+                        val res = EdgeTtsClient.synthesizeWithTimings(
+                            text = chunkText,
+                            voiceId = voiceId,
+                            speechRate = speechRate,
+                            requestBoundaries = requestBoundaries,
+                        )
+                        SynthesizedChunk(res.mp3Bytes, res.wordBoundaries)
+                    }
+                } catch (e: CancellationException) {
+                    deferred.cancel(e)
+                    throw e
+                } catch (e: Exception) {
+                    AppLogger.w(TAG, "Edge-TTS failed on chunk ${idx + 1}, will fallback to local TTS", e)
+                    SynthesizedChunk(null, emptyList())
+                }
+                deferred.complete(result)
+            }
+            deferred
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -111,6 +218,13 @@ class TtsPlaybackService : Service() {
             }
 
             ACTION_TOGGLE_PAUSE -> togglePausePlayback()
+            ACTION_TAP_CLAUSE -> {
+                val idx = intent.getIntExtra(EXTRA_CLAUSE_INDEX, -1)
+                if (idx >= 0) {
+                    handleTapClause(idx)
+                }
+            }
+
             ACTION_STOP -> stopPlaybackAndIdle()
             else -> {
                 if (PlaybackStateStore.uiState.value.phase == PlaybackPhase.IDLE) {
@@ -122,11 +236,12 @@ class TtsPlaybackService : Service() {
     }
 
     override fun onDestroy() {
-        pausedFlow.value = false
+        cancelPauseTimeout()
+        resetInteractiveState()
         currentJob?.cancel()
         audioPlayer.release()
         serviceScope.cancel()
-        PlaybackStateStore.clearHighlightBoxes()
+        PlaybackStateStore.clearReadingSessionData()
         PlaybackStateStore.updateState {
             if (it.phase != PlaybackPhase.IDLE) {
                 it.copy(phase = PlaybackPhase.IDLE, statusText = "已关闭")
@@ -139,7 +254,9 @@ class TtsPlaybackService : Service() {
 
     private fun stopGracefullyAfterForegroundStart(statusMessage: String) {
         ensureForeground(statusMessage)
-        PlaybackStateStore.clearHighlightBoxes()
+        cancelPauseTimeout()
+        resetInteractiveState()
+        PlaybackStateStore.clearReadingSessionData()
         PlaybackStateStore.updateState { it.copy(phase = PlaybackPhase.IDLE, statusText = statusMessage) }
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -148,56 +265,408 @@ class TtsPlaybackService : Service() {
         stopSelf()
     }
 
+    private data class SynthesizedChunk(
+        val mp3Bytes: ByteArray?,
+        val wordBoundaries: List<WordTiming>,
+    )
+
     private fun startBitmapOcrPipeline(request: PendingOcrRequest, sourceLabel: String) {
         val gen = generationCounter.incrementAndGet()
-        pausedFlow.value = false
+        cancelPauseTimeout()
+        resetInteractiveState()
         currentJob?.cancel()
         audioPlayer.stopCurrentPlayback()
-        PlaybackStateStore.clearHighlightBoxes()
+        PlaybackStateStore.clearReadingSessionData()
 
-        ensureForeground("正在离线识别框选文字…")
+        ensureForeground("正在离线识别屏幕文字…")
         PlaybackStateStore.updateState {
             it.copy(
                 phase = PlaybackPhase.PREPARING,
-                statusText = "正在识别框选文字…",
+                statusText = "正在极速识别屏幕文字…",
             )
         }
 
         currentJob = serviceScope.launch(Dispatchers.IO) {
+            var playbackJob: Job? = null
+            var bitmapRecycled = false
             try {
-                val ocrDoc = ImageOcrHelper.recognizeBitmapWithLayout(
+                val settings = settingsRepository.getCurrent()
+                latestSettings = settings
+                val online = isNetworkAvailable()
+                val useEdgeEngine = settings.engine == TtsEngineType.EDGE && online
+                if (settings.engine == TtsEngineType.EDGE && !online) {
+                    AppLogger.i(TAG, "No active internet connection detected; switching immediately to local offline TTS.")
+                }
+
+                val playlist = DynamicPlaylist(
+                    useEdgeEngine = useEdgeEngine,
+                    requestBoundaries = request.trackHighlight,
+                )
+                var remainingMaxChars = settings.maxChars
+                val accumulatedSpoken = StringBuilder()
+                var anyTranslated = false
+
+                suspend fun prepareAndAppendStage(rawDoc: OcrDocument, isStage1: Boolean): Int {
+                    if (!isGenActive(gen) || rawDoc.text.isBlank() || remainingMaxChars <= 0) return 0
+                    var activeDoc: OcrDocument? = trimAndCapDocument(rawDoc, remainingMaxChars)
+                    var processed = activeDoc?.text.orEmpty()
+                    if (processed.isBlank()) return 0
+                    remainingMaxChars = (remainingMaxChars - processed.length).coerceAtLeast(0)
+
+                    if (online && settings.enableAutoTranslation && TextTranslator.isMostlyEnglish(processed)) {
+                        if (isStage1) {
+                            PlaybackStateStore.updateState {
+                                it.copy(phase = PlaybackPhase.PREPARING, statusText = "检测到英文，正在翻译…")
+                            }
+                        }
+                        val aligned = TextTranslator.translateToChineseAligned(processed)
+                        if (!isGenActive(gen)) return 0
+                        if (aligned != null && aligned.translatedText.isNotBlank()) {
+                            activeDoc = activeDoc?.let { origDoc ->
+                                ReadHighlightAligner.mapTranslatedDocument(origDoc, aligned.translatedText, aligned.pairs)
+                            }
+                            processed = aligned.translatedText
+                            anyTranslated = true
+                        }
+                    }
+
+                    // 第 1 段采用超短 52 字首片抢跑；第 2 段采用完整大段减少网络请求次数
+                    val chunks = if (isStage1) {
+                        TextChunker.splitWithOffsets(processed, firstChunkTarget = 52, nextChunkTarget = 300)
+                    } else {
+                        TextChunker.splitWithOffsets(processed, firstChunkTarget = 300, nextChunkTarget = 300)
+                    }
+                    if (chunks.isEmpty()) return 0
+
+                    val addedStartIdx = playlist.size()
+                    val allClauses = playlist.appendStage(chunks, if (request.trackHighlight) activeDoc else null)
+                    activeGlobalClauses = allClauses
+                    PlaybackStateStore.updateInteractiveClauses(allClauses)
+
+                    if (accumulatedSpoken.isNotEmpty()) accumulatedSpoken.append('\n')
+                    accumulatedSpoken.append(processed)
+                    val totalNow = playlist.size()
+                    PlaybackStateStore.updateState {
+                        it.copy(
+                            spokenText = accumulatedSpoken.toString(),
+                            wasTranslated = anyTranslated,
+                            totalChunks = totalNow,
+                        )
+                    }
+                    // 后台第 2 段 OCR 到达时立刻按顺序预合成后半屏全部分片，避免播到或跳到后半屏时再次等待合成
+                    if (!isStage1 && useEdgeEngine && chunks.isNotEmpty()) {
+                        val stage2EndIdx = addedStartIdx + chunks.size
+                        serviceScope.launch(Dispatchers.IO) {
+                            for (prefetchIdx in addedStartIdx until stage2EndIdx) {
+                                if (!isGenActive(gen)) break
+                                val job = playlist.getOrStartSynthesis(
+                                    idx = prefetchIdx,
+                                    scope = serviceScope,
+                                    voiceId = settings.edgeVoice,
+                                    speechRate = settings.speechRate,
+                                    isOnline = ::isNetworkAvailable,
+                                )
+                                AppLogger.i(TAG, "Prefetching stage2 TTS chunk #${prefetchIdx + 1}/$stage2EndIdx in background.")
+                                try {
+                                    job?.await()
+                                    if (isGenActive(gen)) {
+                                        AppLogger.i(TAG, "Stage2 TTS chunk #${prefetchIdx + 1}/$stage2EndIdx cached in RAM.")
+                                    }
+                                } catch (_: CancellationException) {
+                                    break
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                    }
+                    signalCommand()
+                    return chunks.size
+                }
+
+                val stage2Doc = ImageOcrHelper.recognizeBitmapStaged(
                     context = applicationContext,
                     bitmap = request.bitmap,
                     offsetX = request.cropLeft,
                     offsetY = request.cropTop,
+                    onStage1Ready = { stage1Doc, hasMore ->
+                        if (!isGenActive(gen)) return@recognizeBitmapStaged
+                        PlaybackStateStore.setOcrMorePending(hasMore)
+                        val added = prepareAndAppendStage(stage1Doc, isStage1 = true)
+                        if (added > 0 && isGenActive(gen)) {
+                            PlaybackStateStore.updateState {
+                                it.copy(
+                                    phase = PlaybackPhase.PREPARING,
+                                    statusText = if (useEdgeEngine) "正在合成语音…" else "离线直读准备中…",
+                                    currentChunk = 1,
+                                    totalChunks = playlist.size(),
+                                )
+                            }
+                            AppLogger.i(
+                                TAG,
+                                "Speaking stage1 ${stage1Doc.text.length} chars (chunks=${playlist.size()}, clauses=${activeGlobalClauses.size}, hasMore=$hasMore) " +
+                                    "via ${if (useEdgeEngine) "edge" else "local"}, voice=${settings.edgeVoice}, " +
+                                    "focus=${settings.audioFocusMode.key}, highlight=${request.trackHighlight}, online=$online, source=$sourceLabel",
+                            )
+                            audioPlayer.acquireAudioFocusIfNeeded(settings.audioFocusMode)
+                            // 立刻并发启动第 1 段合成与播放，与后台第 2 段 OCR 识别完全并行重叠！
+                            playbackJob = launch(Dispatchers.IO) {
+                                playDynamicPlaylist(gen, playlist, settings)
+                            }
+                        }
+                    },
                 )
-                if (!isGenActive(gen)) return@launch
-                if (ocrDoc.text.isBlank()) {
-                    AppLogger.w(TAG, "No text recognized from cropped region.")
-                    finishToIdle(gen, "框选区域未识别到文字")
-                    return@launch
-                }
-                val highlightDoc = if (request.trackHighlight) ocrDoc else null
-                runSpeakFlow(gen, ocrDoc.text, sourceLabel, highlightDoc)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                AppLogger.e(TAG, "Region OCR pipeline failed", e)
-                finishToIdle(gen, "框选识字失败")
-            } finally {
+
+                // OCR 已全部用完裁剪图，立即释放内存（无需等到播放结束）
                 if (!request.bitmap.isRecycled) {
                     request.bitmap.recycle()
+                }
+                bitmapRecycled = true
+
+                if (!isGenActive(gen)) {
+                    playbackJob?.cancel()
+                    return@launch
+                }
+
+                if (stage2Doc != null && stage2Doc.text.isNotBlank()) {
+                    val added2 = prepareAndAppendStage(stage2Doc, isStage1 = false)
+                    AppLogger.i(
+                        TAG,
+                        "Appended stage2 ${stage2Doc.text.length} chars (+$added2 chunks, totalChunks=${playlist.size()}, totalClauses=${activeGlobalClauses.size}).",
+                    )
+                }
+
+                playlist.isComplete.set(true)
+                PlaybackStateStore.setOcrMorePending(false)
+                signalCommand()
+
+                if (playbackJob == null) {
+                    if (playlist.size() > 0 && isGenActive(gen)) {
+                        audioPlayer.acquireAudioFocusIfNeeded(settings.audioFocusMode)
+                        playbackJob = launch(Dispatchers.IO) {
+                            playDynamicPlaylist(gen, playlist, settings)
+                        }
+                    } else {
+                        AppLogger.w(TAG, "No text recognized from captured region.")
+                        val emptyMsg = if (sourceLabel == "框选朗读") "框选区域未识别到文字" else "当前屏幕未识别到文字"
+                        finishToIdle(gen, emptyMsg)
+                        return@launch
+                    }
+                }
+
+                playbackJob?.join()
+                if (isGenActive(gen)) {
+                    finishToIdle(gen, "朗读完成")
+                }
+            } catch (e: CancellationException) {
+                playbackJob?.cancel()
+                AppLogger.i(TAG, "Playback gen=$gen cancelled.")
+                throw e
+            } catch (e: Exception) {
+                playbackJob?.cancel()
+                AppLogger.e(TAG, "Region OCR pipeline failed", e)
+                if (isGenActive(gen)) {
+                    finishToIdle(gen, "截屏识字失败")
+                }
+            } finally {
+                PlaybackStateStore.setOcrMorePending(false)
+                if (!bitmapRecycled && !request.bitmap.isRecycled) {
+                    request.bitmap.recycle()
+                }
+                if (isGenActive(gen)) {
+                    audioPlayer.abandonAudioFocus()
                 }
             }
         }
     }
 
+    /**
+     * 支持两段式动态追加分片的可跳转播放器：
+     * - 顺序播放时自动预合成下一片；
+     * - 无论播放中还是暂停态，点任意句子都立刻无缝跳到该句并连续往后读；
+     * - 若第 1 段已播完而后台第 2 段还在最后几百毫秒收尾，则安静等待唤醒后继续无缝衔接。
+     */
+    private suspend fun playDynamicPlaylist(
+        gen: Long,
+        playlist: DynamicPlaylist,
+        settings: UserSettings,
+    ) {
+        var currentChunkIdx = 0
+        var startClauseLocalIdx = 0
+
+        while (isGenActive(gen)) {
+            val jump = consumePendingJump()
+            if (jump != null) {
+                val target = activeGlobalClauses.getOrNull(jump.globalClauseIndex)
+                if (target != null) {
+                    currentChunkIdx = target.chunkIndex
+                    startClauseLocalIdx = target.clauseIndexInChunk
+                }
+            }
+
+            if (pausedFlow.value) {
+                awaitResumeOrCommand()
+                continue
+            }
+            if (!isGenActive(gen)) break
+
+            val entry = playlist.getOrNull(currentChunkIdx)
+            if (entry == null) {
+                if (!playlist.isComplete.get()) {
+                    awaitPlaylistUpdateOrCommand(playlist, currentChunkIdx)
+                    continue
+                }
+                if (pausedFlow.value) {
+                    awaitResumeOrCommand()
+                    continue
+                }
+                break
+            }
+
+            val totalNow = playlist.size()
+            val progress = "${currentChunkIdx + 1}/$totalNow"
+            val chunk = entry.chunk
+            val clauses = entry.clauses
+            val globalStart = entry.globalStartIndex
+
+            // 预合成下一片（保持零间隔流水线）
+            if (playlist.useEdgeEngine && currentChunkIdx + 1 < totalNow) {
+                playlist.getOrStartSynthesis(
+                    idx = currentChunkIdx + 1,
+                    scope = serviceScope,
+                    voiceId = settings.edgeVoice,
+                    speechRate = settings.speechRate,
+                    isOnline = ::isNetworkAvailable,
+                )
+            }
+
+            val synthesized = if (playlist.useEdgeEngine) {
+                playlist.getOrStartSynthesis(
+                    idx = currentChunkIdx,
+                    scope = serviceScope,
+                    voiceId = settings.edgeVoice,
+                    speechRate = settings.speechRate,
+                    isOnline = ::isNetworkAvailable,
+                )?.await()
+            } else {
+                null
+            }
+            if (!isGenActive(gen)) break
+
+            // 合成等待期间如果用户触发了跳句，立刻切去目标句
+            if (pendingJump != null) {
+                continue
+            }
+            if (pausedFlow.value) {
+                awaitResumeOrCommand()
+                continue
+            }
+
+            val mp3Bytes = synthesized?.mp3Bytes
+            if (mp3Bytes != null) {
+                PlaybackStateStore.updateState {
+                    it.copy(
+                        phase = PlaybackPhase.SPEAKING,
+                        statusText = "正在朗读 ($progress)",
+                        currentChunk = currentChunkIdx + 1,
+                        totalChunks = playlist.size(),
+                    )
+                }
+                val result = try {
+                    val hasClauses = clauses.isNotEmpty()
+                    audioPlayer.playMp3Bytes(
+                        mp3Bytes = mp3Bytes,
+                        volume = latestSettings.speechVolume,
+                        startCueIndex = startClauseLocalIdx,
+                        singleCueOnly = false,
+                        buildTimeline = if (hasClauses) {
+                            { durationMs ->
+                                ReadHighlightAligner.buildTimedCues(
+                                    chunkText = chunk.text,
+                                    clauses = clauses,
+                                    wordBoundaries = synthesized.wordBoundaries,
+                                    audioDurationMs = durationMs,
+                                    globalStartIndex = globalStart,
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        onCueChanged = if (hasClauses) {
+                            { cue ->
+                                if (isGenActive(gen)) {
+                                    currentActiveClauseIndex = cue.globalClauseIndex
+                                    PlaybackStateStore.updateHighlightBoxes(cue.boxes)
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    AppLogger.w(TAG, "MP3 playback failed on chunk ${currentChunkIdx + 1}, using local fallback", e)
+                    if (isGenActive(gen)) {
+                        playLocalChunkRange(
+                            gen = gen,
+                            chunkText = chunk.text,
+                            clauses = clauses,
+                            globalStartIndex = globalStart,
+                            startClauseLocalIdx = startClauseLocalIdx,
+                            singleClauseOnly = false,
+                            progress = progress,
+                            currentChunk = currentChunkIdx + 1,
+                            totalChunks = playlist.size(),
+                            labelPrefix = "离线降级朗读",
+                        )
+                    } else {
+                        AudioPlaybackManager.Mp3PlayResult.COMPLETED
+                    }
+                }
+
+                if (result == AudioPlaybackManager.Mp3PlayResult.INTERRUPTED_FOR_JUMP) {
+                    startClauseLocalIdx = 0
+                    continue
+                }
+            } else {
+                val localResult = playLocalChunkRange(
+                    gen = gen,
+                    chunkText = chunk.text,
+                    clauses = clauses,
+                    globalStartIndex = globalStart,
+                    startClauseLocalIdx = startClauseLocalIdx,
+                    singleClauseOnly = false,
+                    progress = progress,
+                    currentChunk = currentChunkIdx + 1,
+                    totalChunks = playlist.size(),
+                    labelPrefix = if (settings.engine == TtsEngineType.LOCAL) "本地朗读中" else "离线直读",
+                )
+                if (localResult == AudioPlaybackManager.Mp3PlayResult.INTERRUPTED_FOR_JUMP) {
+                    startClauseLocalIdx = 0
+                    continue
+                }
+            }
+
+            currentChunkIdx++
+            startClauseLocalIdx = 0
+        }
+    }
+
+    private suspend fun awaitPlaylistUpdateOrCommand(playlist: DynamicPlaylist, neededIdx: Int) {
+        val snapshot = commandVersion.value
+        if (playlist.size() > neededIdx || playlist.isComplete.get() || pendingJump != null) return
+        commandVersion.first {
+            it != snapshot || playlist.size() > neededIdx || playlist.isComplete.get() || pendingJump != null
+        }
+    }
+
     private fun startSpeakPipeline(rawText: String, sourceLabel: String) {
         val gen = generationCounter.incrementAndGet()
-        pausedFlow.value = false
+        cancelPauseTimeout()
+        resetInteractiveState()
         currentJob?.cancel()
         audioPlayer.stopCurrentPlayback()
-        PlaybackStateStore.clearHighlightBoxes()
+        PlaybackStateStore.clearReadingSessionData()
 
         ensureForeground("准备朗读…")
         PlaybackStateStore.updateState {
@@ -236,8 +705,9 @@ class TtsPlaybackService : Service() {
 
             if (!isGenActive(gen)) return
 
+            val online = isNetworkAvailable()
             var wasTranslated = false
-            if (settings.enableAutoTranslation && TextTranslator.isMostlyEnglish(processed)) {
+            if (online && settings.enableAutoTranslation && TextTranslator.isMostlyEnglish(processed)) {
                 PlaybackStateStore.updateState {
                     it.copy(phase = PlaybackPhase.PREPARING, statusText = "检测到英文，正在翻译…")
                 }
@@ -260,18 +730,44 @@ class TtsPlaybackService : Service() {
                 return
             }
 
-            val chunkClauses = chunks.map { chunk ->
-                if (activeDoc != null) {
+            // 为每个分片构建短句，并扁平化生成全局可点击短句索引（供「指哪读哪」命中）
+            val chunkVisibleClauses = ArrayList<List<HighlightClause>>(chunks.size)
+            val chunkGlobalStartIndices = IntArray(chunks.size)
+            val flatInteractive = mutableListOf<InteractiveClause>()
+
+            for ((chunkIdx, chunk) in chunks.withIndex()) {
+                chunkGlobalStartIndices[chunkIdx] = flatInteractive.size
+                val visible = if (activeDoc != null) {
                     ReadHighlightAligner.buildClausesForChunk(activeDoc, chunk.text, chunk.startOffset)
+                        .filter { it.boxes.isNotEmpty() }
                 } else {
                     emptyList()
                 }
+                chunkVisibleClauses.add(visible)
+                for ((localIdx, clause) in visible.withIndex()) {
+                    flatInteractive.add(
+                        InteractiveClause(
+                            globalIndex = flatInteractive.size,
+                            chunkIndex = chunkIdx,
+                            clauseIndexInChunk = localIdx,
+                            text = clause.text,
+                            boxes = clause.boxes,
+                        )
+                    )
+                }
+            }
+            activeGlobalClauses = flatInteractive
+            PlaybackStateStore.updateInteractiveClauses(flatInteractive)
+
+            val useEdgeEngine = settings.engine == TtsEngineType.EDGE && online
+            if (settings.engine == TtsEngineType.EDGE && !online) {
+                AppLogger.i(TAG, "No active internet connection detected; switching immediately to local offline TTS.")
             }
 
             PlaybackStateStore.updateState {
                 it.copy(
                     phase = PlaybackPhase.PREPARING,
-                    statusText = if (settings.engine == TtsEngineType.EDGE) "正在合成语音…" else "正在本地朗读…",
+                    statusText = if (useEdgeEngine) "正在合成语音…" else "离线直读准备中…",
                     spokenText = processed,
                     wasTranslated = wasTranslated,
                     currentChunk = 1,
@@ -281,18 +777,22 @@ class TtsPlaybackService : Service() {
 
             AppLogger.i(
                 TAG,
-                "Speaking ${processed.length} chars (${chunks.size} chunks) via ${settings.engine.key}, " +
-                    "voice=${settings.edgeVoice}, focus=${settings.audioFocusMode.key}, " +
-                    "highlight=${activeDoc != null}, source=$sourceLabel",
+                "Speaking ${processed.length} chars (${chunks.size} chunks, ${flatInteractive.size} clauses) " +
+                    "via ${if (useEdgeEngine) "edge" else "local"}, voice=${settings.edgeVoice}, " +
+                    "focus=${settings.audioFocusMode.key}, highlight=${activeDoc != null}, online=$online, source=$sourceLabel",
             )
 
             audioPlayer.acquireAudioFocusIfNeeded(settings.audioFocusMode)
 
-            if (settings.engine == TtsEngineType.EDGE) {
-                playChunksWithEdgePipeline(gen, chunks, chunkClauses, settings, requestBoundaries = activeDoc != null)
-            } else {
-                playChunksLocal(gen, chunks, chunkClauses, settings)
-            }
+            playIndexedChunks(
+                gen = gen,
+                chunks = chunks,
+                chunkClauses = chunkVisibleClauses,
+                chunkGlobalStartIndices = chunkGlobalStartIndices,
+                settings = settings,
+                useEdgeEngine = useEdgeEngine,
+                requestBoundaries = activeDoc != null,
+            )
 
             if (isGenActive(gen)) {
                 finishToIdle(gen, "朗读完成")
@@ -313,192 +813,281 @@ class TtsPlaybackService : Service() {
         }
     }
 
-    private fun trimAndCapDocument(doc: OcrDocument, maxChars: Int): OcrDocument {
-        var start = 0
-        while (start < doc.text.length && doc.text[start].isWhitespace()) start++
-        var end = doc.text.length
-        while (end > start && doc.text[end - 1].isWhitespace()) end--
-        if (end - start > maxChars) {
-            end = start + maxChars
-            AppLogger.i(TAG, "Text truncated to $maxChars chars.")
-        }
-        return OcrDocument(
-            text = doc.text.substring(start, end),
-            charBoxes = doc.charBoxes.subList(start, end),
-            lineIndices = doc.lineIndices.subList(start, end),
-        )
-    }
-
-    private suspend fun playChunksWithEdgePipeline(
+    /**
+     * 可跳转、带片内音频缓存的分片播放器：
+     * - 顺序播放时自动预合成下一片（保持零停顿体验）；
+     * - 支持任意向前/向后跨片跳转连读与暂停态单句点读；
+     * - 无网或 Edge 失败时自动回退本地离线 TTS，且同样支持单句点读与跳读。
+     */
+    private suspend fun playIndexedChunks(
         gen: Long,
         chunks: List<TextChunker.TextChunk>,
         chunkClauses: List<List<HighlightClause>>,
+        chunkGlobalStartIndices: IntArray,
         settings: UserSettings,
+        useEdgeEngine: Boolean,
         requestBoundaries: Boolean,
     ) {
-        val channel = Channel<SynthesizedChunk>(capacity = 1)
-        val producer = serviceScope.launch(Dispatchers.IO) {
-            try {
-                for ((idx, chunk) in chunks.withIndex()) {
-                    if (!isGenActive(gen)) break
+        val cacheLock = Any()
+        val synthesisJobs = arrayOfNulls<CompletableDeferred<SynthesizedChunk>>(chunks.size)
+
+        fun getOrStartSynthesis(idx: Int): CompletableDeferred<SynthesizedChunk> {
+            synchronized(cacheLock) {
+                synthesisJobs[idx]?.let { return it }
+                val deferred = CompletableDeferred<SynthesizedChunk>()
+                synthesisJobs[idx] = deferred
+                serviceScope.launch(Dispatchers.IO) {
                     val result = try {
-                        EdgeTtsClient.synthesizeWithTimings(
-                            text = chunk.text,
-                            voiceId = settings.edgeVoice,
-                            speechRate = settings.speechRate,
-                            requestBoundaries = requestBoundaries,
-                        )
+                        if (!useEdgeEngine || !isNetworkAvailable()) {
+                            SynthesizedChunk(null, emptyList())
+                        } else {
+                            val res = EdgeTtsClient.synthesizeWithTimings(
+                                text = chunks[idx].text,
+                                voiceId = settings.edgeVoice,
+                                speechRate = settings.speechRate,
+                                requestBoundaries = requestBoundaries,
+                            )
+                            SynthesizedChunk(res.mp3Bytes, res.wordBoundaries)
+                        }
                     } catch (e: CancellationException) {
+                        deferred.cancel(e)
                         throw e
                     } catch (e: Exception) {
                         AppLogger.w(TAG, "Edge-TTS failed on chunk ${idx + 1}, will fallback to local TTS", e)
-                        null
+                        SynthesizedChunk(null, emptyList())
                     }
-                    channel.send(
-                        SynthesizedChunk(
-                            index = idx,
-                            text = chunk.text,
-                            clauses = chunkClauses[idx],
-                            mp3Bytes = result?.mp3Bytes,
-                            wordBoundaries = result?.wordBoundaries.orEmpty(),
-                        )
-                    )
+                    deferred.complete(result)
                 }
-            } finally {
-                channel.close()
+                return deferred
             }
         }
 
-        try {
-            for (item in channel) {
-                if (!isGenActive(gen)) break
-                awaitIfPaused()
-                if (!isGenActive(gen)) break
-                val progress = "${item.index + 1}/${chunks.size}"
+        var currentChunkIdx = 0
+        var startClauseLocalIdx = 0
+        var singleClauseOnly = false
 
-                if (item.mp3Bytes != null) {
+        while (isGenActive(gen)) {
+            // 先检查是否有待处理的跳句请求
+            val jump = consumePendingJump()
+            if (jump != null) {
+                val target = activeGlobalClauses.getOrNull(jump.globalClauseIndex)
+                if (target != null) {
+                    currentChunkIdx = target.chunkIndex
+                    startClauseLocalIdx = target.clauseIndexInChunk
+                    singleClauseOnly = !jump.continuous
+                }
+            }
+
+            if (currentChunkIdx !in chunks.indices) {
+                // 若当前处于暂停单句点读状态，留在循环等待用户再点或继续，不提前退出
+                if (pausedFlow.value) {
+                    awaitResumeOrCommand()
+                    continue
+                }
+                break
+            }
+
+            if (!singleClauseOnly && pausedFlow.value) {
+                awaitResumeOrCommand()
+                continue
+            }
+            if (!isGenActive(gen)) break
+
+            val chunk = chunks[currentChunkIdx]
+            val clauses = chunkClauses[currentChunkIdx]
+            val globalStart = chunkGlobalStartIndices[currentChunkIdx]
+            val progress = "${currentChunkIdx + 1}/${chunks.size}"
+
+            // 预合成下一片（保持零间隔流水线）
+            if (useEdgeEngine && !singleClauseOnly && currentChunkIdx + 1 < chunks.size) {
+                getOrStartSynthesis(currentChunkIdx + 1)
+            }
+
+            val synthesized = if (useEdgeEngine) getOrStartSynthesis(currentChunkIdx).await() else null
+            if (!isGenActive(gen)) break
+
+            val mp3Bytes = synthesized?.mp3Bytes
+            if (mp3Bytes != null) {
+                if (!singleClauseOnly) {
                     PlaybackStateStore.updateState {
                         it.copy(
                             phase = PlaybackPhase.SPEAKING,
                             statusText = "正在朗读 ($progress)",
-                            currentChunk = item.index + 1,
+                            currentChunk = currentChunkIdx + 1,
                             totalChunks = chunks.size,
                         )
                     }
-                    try {
-                        val hasClauses = item.clauses.any { it.boxes.isNotEmpty() }
-                        audioPlayer.playMp3Bytes(
-                            mp3Bytes = item.mp3Bytes,
-                            volume = latestSettings.speechVolume,
-                            buildTimeline = if (hasClauses) {
-                                { durationMs ->
-                                    ReadHighlightAligner.buildTimedCues(
-                                        chunkText = item.text,
-                                        clauses = item.clauses,
-                                        wordBoundaries = item.wordBoundaries,
-                                        audioDurationMs = durationMs,
-                                    )
+                }
+                val result = try {
+                    val hasClauses = clauses.isNotEmpty()
+                    audioPlayer.playMp3Bytes(
+                        mp3Bytes = mp3Bytes,
+                        volume = latestSettings.speechVolume,
+                        startCueIndex = startClauseLocalIdx,
+                        singleCueOnly = singleClauseOnly,
+                        buildTimeline = if (hasClauses) {
+                            { durationMs ->
+                                ReadHighlightAligner.buildTimedCues(
+                                    chunkText = chunk.text,
+                                    clauses = clauses,
+                                    wordBoundaries = synthesized.wordBoundaries,
+                                    audioDurationMs = durationMs,
+                                    globalStartIndex = globalStart,
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        onCueChanged = if (hasClauses) {
+                            { cue ->
+                                if (isGenActive(gen)) {
+                                    currentActiveClauseIndex = cue.globalClauseIndex
+                                    PlaybackStateStore.updateHighlightBoxes(cue.boxes)
                                 }
-                            } else {
-                                null
-                            },
-                            onHighlightBoxes = if (hasClauses) {
-                                { boxes ->
-                                    if (isGenActive(gen)) {
-                                        PlaybackStateStore.updateHighlightBoxes(boxes)
-                                    }
+                            }
+                        } else {
+                            null
+                        },
+                        onSingleAuditionFinished = { cue ->
+                            if (isGenActive(gen)) {
+                                lastAuditionedClauseIndex = cue.globalClauseIndex
+                                pausedFlow.value = true
+                                schedulePauseTimeout()
+                                PlaybackStateStore.updateState {
+                                    it.copy(phase = PlaybackPhase.PAUSED, statusText = "已暂停")
                                 }
-                            } else {
-                                null
-                            },
+                            }
+                        },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    AppLogger.w(TAG, "MP3 playback failed on chunk ${currentChunkIdx + 1}, using local fallback", e)
+                    if (isGenActive(gen)) {
+                        playLocalChunkRange(
+                            gen = gen,
+                            chunkText = chunk.text,
+                            clauses = clauses,
+                            startClauseLocalIdx = startClauseLocalIdx,
+                            singleClauseOnly = singleClauseOnly,
+                            progress = progress,
+                            currentChunk = currentChunkIdx + 1,
+                            totalChunks = chunks.size,
+                            labelPrefix = "离线降级朗读",
                         )
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        AppLogger.w(TAG, "MP3 playback failed on chunk ${item.index + 1}, using local fallback", e)
-                        if (isGenActive(gen)) {
-                            speakChunkViaLocalFallback(gen, item.text, item.clauses, progress, chunks.size, item.index + 1)
-                        }
+                    } else {
+                        AudioPlaybackManager.Mp3PlayResult.COMPLETED
                     }
-                } else {
-                    speakChunkViaLocalFallback(gen, item.text, item.clauses, progress, chunks.size, item.index + 1)
+                }
+
+                if (result == AudioPlaybackManager.Mp3PlayResult.INTERRUPTED_FOR_JUMP) {
+                    startClauseLocalIdx = 0
+                    singleClauseOnly = false
+                    continue
+                }
+            } else {
+                val localResult = playLocalChunkRange(
+                    gen = gen,
+                    chunkText = chunk.text,
+                    clauses = clauses,
+                    startClauseLocalIdx = startClauseLocalIdx,
+                    singleClauseOnly = singleClauseOnly,
+                    progress = progress,
+                    currentChunk = currentChunkIdx + 1,
+                    totalChunks = chunks.size,
+                    labelPrefix = if (settings.engine == TtsEngineType.LOCAL) "本地朗读中" else "离线直读",
+                )
+                if (localResult == AudioPlaybackManager.Mp3PlayResult.INTERRUPTED_FOR_JUMP) {
+                    startClauseLocalIdx = 0
+                    singleClauseOnly = false
+                    continue
                 }
             }
-        } finally {
-            producer.cancel()
+
+            if (singleClauseOnly) {
+                // 单句点读结束（本地 TTS 分支）：回到暂停态等待下次操作
+                singleClauseOnly = false
+                pausedFlow.value = true
+                schedulePauseTimeout()
+                PlaybackStateStore.updateState {
+                    it.copy(phase = PlaybackPhase.PAUSED, statusText = "已暂停")
+                }
+                awaitResumeOrCommand()
+                continue
+            }
+
+            currentChunkIdx++
+            startClauseLocalIdx = 0
         }
     }
 
-    private suspend fun speakChunkViaLocalFallback(
+    private suspend fun playLocalChunkRange(
         gen: Long,
         chunkText: String,
         clauses: List<HighlightClause>,
+        globalStartIndex: Int = 0,
+        startClauseLocalIdx: Int,
+        singleClauseOnly: Boolean,
         progress: String,
-        totalChunks: Int,
         currentChunk: Int,
-    ) {
-        PlaybackStateStore.updateState {
-            it.copy(
-                phase = PlaybackPhase.SPEAKING,
-                statusText = "离线降级朗读 ($progress)",
-                currentChunk = currentChunk,
-                totalChunks = totalChunks,
-            )
-        }
-        speakLocalWithHighlight(gen, chunkText, clauses, latestSettings.speechRate, latestSettings.speechVolume)
-    }
-
-    private suspend fun playChunksLocal(
-        gen: Long,
-        chunks: List<TextChunker.TextChunk>,
-        chunkClauses: List<List<HighlightClause>>,
-        settings: UserSettings,
-    ) {
-        for ((idx, chunk) in chunks.withIndex()) {
-            if (!isGenActive(gen)) break
-            awaitIfPaused()
-            if (!isGenActive(gen)) break
-            val progress = "${idx + 1}/${chunks.size}"
+        totalChunks: Int,
+        labelPrefix: String,
+    ): AudioPlaybackManager.Mp3PlayResult {
+        if (!singleClauseOnly) {
             PlaybackStateStore.updateState {
                 it.copy(
                     phase = PlaybackPhase.SPEAKING,
-                    statusText = "本地朗读中 ($progress)",
-                    currentChunk = idx + 1,
-                    totalChunks = chunks.size,
+                    statusText = "$labelPrefix ($progress)",
+                    currentChunk = currentChunk,
+                    totalChunks = totalChunks,
                 )
             }
-            speakLocalWithHighlight(gen, chunk.text, chunkClauses[idx], settings.speechRate, latestSettings.speechVolume)
         }
-    }
 
-    private suspend fun speakLocalWithHighlight(
-        gen: Long,
-        chunkText: String,
-        clauses: List<HighlightClause>,
-        speechRate: Float,
-        volume: Float,
-    ) {
-        val visibleClauses = clauses.filter { it.boxes.isNotEmpty() }
-        if (visibleClauses.isEmpty()) {
+        if (clauses.isEmpty()) {
             while (isGenActive(gen)) {
-                awaitIfPaused()
-                if (!isGenActive(gen)) return
-                val res = audioPlayer.speakLocalFallback(chunkText, speechRate, volume)
-                if (res == AudioPlaybackManager.LocalTtsResult.COMPLETED) return
+                if (pendingJump != null) return AudioPlaybackManager.Mp3PlayResult.INTERRUPTED_FOR_JUMP
+                if (pausedFlow.value) {
+                    awaitResumeOrCommand()
+                    continue
+                }
+                val res = audioPlayer.speakLocalFallback(chunkText, latestSettings.speechRate, latestSettings.speechVolume)
+                if (res == AudioPlaybackManager.LocalTtsResult.COMPLETED) return AudioPlaybackManager.Mp3PlayResult.COMPLETED
             }
-            return
+            return AudioPlaybackManager.Mp3PlayResult.COMPLETED
         }
 
-        var clauseIdx = 0
-        while (clauseIdx < visibleClauses.size && isGenActive(gen)) {
-            awaitIfPaused()
-            if (!isGenActive(gen)) return
+        // 单句点读模式（本地 TTS）：仅朗读这 1 句并停住
+        if (singleClauseOnly) {
+            val targetClause = clauses.getOrNull(startClauseLocalIdx.coerceIn(0, clauses.lastIndex))
+                ?: return AudioPlaybackManager.Mp3PlayResult.COMPLETED
+            PlaybackStateStore.updateHighlightBoxes(targetClause.boxes)
+            val res = audioPlayer.speakLocalFallback(
+                text = targetClause.text,
+                speechRate = latestSettings.speechRate,
+                volume = latestSettings.speechVolume,
+            )
+            return if (res == AudioPlaybackManager.LocalTtsResult.INTERRUPTED && pendingJump != null) {
+                AudioPlaybackManager.Mp3PlayResult.INTERRUPTED_FOR_JUMP
+            } else {
+                AudioPlaybackManager.Mp3PlayResult.COMPLETED
+            }
+        }
 
-            val sliceStart = visibleClauses[clauseIdx].startInChunk.coerceIn(0, chunkText.length)
+        var clauseIdx = startClauseLocalIdx.coerceIn(0, clauses.lastIndex)
+        while (clauseIdx < clauses.size && isGenActive(gen)) {
+            if (pendingJump != null) return AudioPlaybackManager.Mp3PlayResult.INTERRUPTED_FOR_JUMP
+            if (pausedFlow.value) {
+                awaitResumeOrCommand()
+                continue
+            }
+            if (!isGenActive(gen)) return AudioPlaybackManager.Mp3PlayResult.COMPLETED
+
+            val sliceStart = clauses[clauseIdx].startInChunk.coerceIn(0, chunkText.length)
             val subText = chunkText.substring(sliceStart)
-            if (subText.isBlank()) return
+            if (subText.isBlank()) return AudioPlaybackManager.Mp3PlayResult.COMPLETED
 
-            val remainingClauses = visibleClauses.subList(clauseIdx, visibleClauses.size).map { c ->
+            val remainingClauses = clauses.subList(clauseIdx, clauses.size).map { c ->
                 c.copy(
                     startInChunk = (c.startInChunk - sliceStart).coerceAtLeast(0),
                     endInChunk = (c.endInChunk - sliceStart).coerceAtLeast(0),
@@ -506,13 +1095,13 @@ class TtsPlaybackService : Service() {
             }
 
             val currentRelativeIdx = AtomicInteger(0)
+            currentActiveClauseIndex = globalStartIndex + clauseIdx
             PlaybackStateStore.updateHighlightBoxes(remainingClauses.first().boxes)
             val receivedRangeCallback = AtomicBoolean(false)
 
-            // 若部分国产系统本地 TTS 引擎不触发 onRangeStart，则用语速估算温和推进高亮
             val fallbackTimerJob = if (remainingClauses.size > 1) {
                 serviceScope.launch(Dispatchers.Default) {
-                    val estimatedTotalMs = ((subText.length * 235L) / speechRate.coerceAtLeast(0.6f))
+                    val estimatedTotalMs = ((subText.length * 235L) / latestSettings.speechRate.coerceAtLeast(0.6f))
                         .toLong()
                         .coerceAtLeast(900L)
                     val cues = ReadHighlightAligner.buildTimedCues(
@@ -531,6 +1120,7 @@ class TtsPlaybackService : Service() {
                         elapsed = maxOf(elapsed, cues[i].startMs)
                         if (!receivedRangeCallback.get() && !pausedFlow.value && isGenActive(gen)) {
                             currentRelativeIdx.set(i)
+                            currentActiveClauseIndex = globalStartIndex + clauseIdx + i
                             PlaybackStateStore.updateHighlightBoxes(cues[i].boxes)
                         }
                     }
@@ -542,8 +1132,8 @@ class TtsPlaybackService : Service() {
             val result = try {
                 audioPlayer.speakLocalFallback(
                     text = subText,
-                    speechRate = speechRate,
-                    volume = volume,
+                    speechRate = latestSettings.speechRate,
+                    volume = latestSettings.speechVolume,
                     onRangeStart = { start, _ ->
                         receivedRangeCallback.set(true)
                         if (!pausedFlow.value && isGenActive(gen)) {
@@ -551,6 +1141,7 @@ class TtsPlaybackService : Service() {
                                 .takeIf { it >= 0 }
                                 ?: remainingClauses.indexOfLast { it.startInChunk <= start }.coerceAtLeast(0)
                             currentRelativeIdx.set(idx)
+                            currentActiveClauseIndex = globalStartIndex + clauseIdx + idx
                             PlaybackStateStore.updateHighlightBoxes(remainingClauses[idx].boxes)
                         }
                     },
@@ -560,29 +1151,29 @@ class TtsPlaybackService : Service() {
             }
 
             if (result == AudioPlaybackManager.LocalTtsResult.COMPLETED) {
-                return
+                return AudioPlaybackManager.Mp3PlayResult.COMPLETED
             }
-            // 暂停后再继续：从当前停留的短句位置重新朗读
-            clauseIdx = (clauseIdx + currentRelativeIdx.get()).coerceIn(0, visibleClauses.lastIndex)
+            if (pendingJump != null) {
+                return AudioPlaybackManager.Mp3PlayResult.INTERRUPTED_FOR_JUMP
+            }
+            clauseIdx = (clauseIdx + currentRelativeIdx.get()).coerceIn(0, clauses.lastIndex)
         }
+        return AudioPlaybackManager.Mp3PlayResult.COMPLETED
     }
 
-    private suspend fun awaitIfPaused() {
-        if (pausedFlow.value) {
-            pausedFlow.first { !it }
-        }
-    }
-
+    /** 点击选区外/空白处：切换总体暂停与顺序连读。 */
     private fun togglePausePlayback() {
         val state = PlaybackStateStore.uiState.value
         when (state.phase) {
             PlaybackPhase.SPEAKING -> {
                 statusBeforePause = state.statusText
+                lastAuditionedClauseIndex = -1
                 pausedFlow.value = true
                 val pausedMp3 = audioPlayer.pause()
                 if (!pausedMp3) {
-                    audioPlayer.pauseLocalTts()
+                    audioPlayer.interruptLocalTts()
                 }
+                schedulePauseTimeout()
                 PlaybackStateStore.updateState {
                     it.copy(phase = PlaybackPhase.PAUSED, statusText = "已暂停")
                 }
@@ -590,8 +1181,38 @@ class TtsPlaybackService : Service() {
             }
 
             PlaybackPhase.PAUSED -> {
+                cancelPauseTimeout()
+                // 情况 1：正处于单句点读中途，直接无缝转为继续顺序连读
+                if (audioPlayer.promoteSingleAuditionToContinuous()) {
+                    lastAuditionedClauseIndex = -1
+                    pausedFlow.value = false
+                    PlaybackStateStore.updateState {
+                        it.copy(phase = PlaybackPhase.SPEAKING, statusText = statusBeforePause.ifBlank { "正在朗读" })
+                    }
+                    AppLogger.i(TAG, "Promoted single-clause audition to continuous playback.")
+                    return
+                }
+
+                // 情况 2：刚刚完成了单句点读（比如第 3 句读完停住），按确认逻辑从下一句（第 4 句）继续顺序连读
+                val auditionedIdx = lastAuditionedClauseIndex
+                lastAuditionedClauseIndex = -1
+                if (auditionedIdx >= 0 && activeGlobalClauses.isNotEmpty()) {
+                    val nextIdx = if (auditionedIdx + 1 < activeGlobalClauses.size) auditionedIdx + 1 else auditionedIdx
+                    pausedFlow.value = false
+                    PlaybackStateStore.updateState {
+                        it.copy(phase = PlaybackPhase.SPEAKING, statusText = statusBeforePause.ifBlank { "正在朗读" })
+                    }
+                    if (!audioPlayer.seekToCueContinuous(nextIdx)) {
+                        requestJump(nextIdx, continuous = true)
+                    }
+                    AppLogger.i(TAG, "Resumed continuous playback from next clause idx=$nextIdx (after audition=$auditionedIdx).")
+                    return
+                }
+
+                // 情况 3：普通顺序播放中途暂停，原毫秒位置无缝续播
                 pausedFlow.value = false
                 val resumedMp3 = audioPlayer.resume()
+                signalCommand()
                 PlaybackStateStore.updateState {
                     it.copy(
                         phase = PlaybackPhase.SPEAKING,
@@ -605,9 +1226,121 @@ class TtsPlaybackService : Service() {
         }
     }
 
+    /**
+     * 点击屏幕内任意一句文字：
+     * - 点「正在高亮的当前句」→ 切换暂停 / 原位无缝继续（无需抬头找按钮或找空白）；
+     * - 点「其他任意未高亮的句子」→ 无论当前播放或暂停，立刻跳过去并从该句持续往后连读。
+     */
+    private fun handleTapClause(globalClauseIndex: Int) {
+        val clauses = activeGlobalClauses
+        if (globalClauseIndex !in clauses.indices) return
+        val phase = PlaybackStateStore.uiState.value.phase
+        if (phase != PlaybackPhase.SPEAKING && phase != PlaybackPhase.PAUSED && phase != PlaybackPhase.PREPARING) return
+
+        if ((phase == PlaybackPhase.SPEAKING || phase == PlaybackPhase.PAUSED) &&
+            globalClauseIndex == currentActiveClauseIndex
+        ) {
+            AppLogger.i(TAG, "Tapped active highlighted clause #$globalClauseIndex -> toggle pause/resume (from phase=$phase)")
+            togglePausePlayback()
+            return
+        }
+
+        cancelPauseTimeout()
+        lastAuditionedClauseIndex = -1
+        pausedFlow.value = false
+        currentActiveClauseIndex = globalClauseIndex
+        PlaybackStateStore.updateHighlightBoxes(clauses[globalClauseIndex].boxes)
+        PlaybackStateStore.updateState {
+            it.copy(
+                phase = PlaybackPhase.SPEAKING,
+                statusText = statusBeforePause.ifBlank { "正在朗读" },
+            )
+        }
+        if (!audioPlayer.seekToCueContinuous(globalClauseIndex)) {
+            requestJump(globalClauseIndex, continuous = true)
+        }
+        AppLogger.i(TAG, "Tap-to-read continuous -> clause #$globalClauseIndex (from phase=$phase)")
+    }
+
+    private fun requestJump(globalClauseIndex: Int, continuous: Boolean) {
+        pendingJump = JumpRequest(globalClauseIndex, continuous)
+        signalCommand()
+        audioPlayer.interruptCurrentChunkForJump()
+        audioPlayer.interruptLocalTts()
+    }
+
+    private fun consumePendingJump(): JumpRequest? {
+        val j = pendingJump
+        pendingJump = null
+        return j
+    }
+
+    private fun signalCommand() {
+        commandVersion.value = commandVersion.value + 1L
+    }
+
+    private suspend fun awaitResumeOrCommand() {
+        val snapshot = commandVersion.value
+        if (!pausedFlow.value || pendingJump != null) return
+        commandVersion.first { it != snapshot || !pausedFlow.value || pendingJump != null }
+    }
+
+    private fun schedulePauseTimeout() {
+        cancelPauseTimeout()
+        pauseTimeoutJob = serviceScope.launch {
+            delay(PAUSE_AUTO_CLEANUP_MS)
+            if (PlaybackStateStore.uiState.value.phase == PlaybackPhase.PAUSED) {
+                AppLogger.i(TAG, "Paused for 5 minutes; auto-stopping and releasing frozen screen.")
+                stopPlaybackAndIdle()
+            }
+        }
+    }
+
+    private fun cancelPauseTimeout() {
+        pauseTimeoutJob?.cancel()
+        pauseTimeoutJob = null
+    }
+
+    private fun resetInteractiveState() {
+        pausedFlow.value = false
+        currentActiveClauseIndex = -1
+        lastAuditionedClauseIndex = -1
+        pendingJump = null
+        activeGlobalClauses = emptyList()
+    }
+
+    private fun trimAndCapDocument(doc: OcrDocument, maxChars: Int): OcrDocument {
+        var start = 0
+        while (start < doc.text.length && doc.text[start].isWhitespace()) start++
+        var end = doc.text.length
+        while (end > start && doc.text[end - 1].isWhitespace()) end--
+        if (end - start > maxChars) {
+            end = start + maxChars
+            AppLogger.i(TAG, "Text truncated to $maxChars chars.")
+        }
+        return OcrDocument(
+            text = doc.text.substring(start, end),
+            charBoxes = doc.charBoxes.subList(start, end),
+            lineIndices = doc.lineIndices.subList(start, end),
+        )
+    }
+
+    private fun isNetworkAvailable(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     private fun stopPlaybackAndIdle() {
         val gen = generationCounter.incrementAndGet()
-        pausedFlow.value = false
+        cancelPauseTimeout()
+        resetInteractiveState()
+        signalCommand()
         currentJob?.cancel()
         audioPlayer.stopCurrentPlayback()
         audioPlayer.abandonAudioFocus()
@@ -616,9 +1349,10 @@ class TtsPlaybackService : Service() {
 
     private fun finishToIdle(gen: Long, statusMessage: String) {
         if (!isGenActive(gen)) return
-        pausedFlow.value = false
+        cancelPauseTimeout()
+        resetInteractiveState()
         audioPlayer.abandonAudioFocus()
-        PlaybackStateStore.clearHighlightBoxes()
+        PlaybackStateStore.clearReadingSessionData()
         PlaybackStateStore.updateState {
             it.copy(phase = PlaybackPhase.IDLE, statusText = statusMessage)
         }
@@ -669,14 +1403,17 @@ class TtsPlaybackService : Service() {
     companion object {
         private const val TAG = "PlaybackService"
         private const val NOTIFICATION_ID = 2001
+        private const val PAUSE_AUTO_CLEANUP_MS = 5 * 60_000L
 
         const val ACTION_SPEAK = "com.liweimin.ttsreader.action.SPEAK"
         const val ACTION_SPEAK_BITMAP = "com.liweimin.ttsreader.action.SPEAK_BITMAP"
         const val ACTION_TOGGLE_PAUSE = "com.liweimin.ttsreader.action.TOGGLE_PAUSE"
+        const val ACTION_TAP_CLAUSE = "com.liweimin.ttsreader.action.TAP_CLAUSE"
         const val ACTION_STOP = "com.liweimin.ttsreader.action.STOP"
 
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_SOURCE = "extra_source"
+        const val EXTRA_CLAUSE_INDEX = "extra_clause_index"
 
         fun speak(context: Context, text: String, source: String = "试听") {
             val intent = Intent(context, TtsPlaybackService::class.java).apply {
@@ -695,8 +1432,7 @@ class TtsPlaybackService : Service() {
             trackHighlight: Boolean = false,
             source: String = "框选朗读",
         ) {
-            PlaybackStateStore.clearHighlightBoxes()
-            // 同步切到 PREPARING，避免静止朗读浮层在 Service 启动前短暂看到 IDLE 而误关
+            PlaybackStateStore.clearReadingSessionData()
             PlaybackStateStore.updateState {
                 it.copy(phase = PlaybackPhase.PREPARING, statusText = "正在识别框选文字…")
             }
@@ -717,6 +1453,14 @@ class TtsPlaybackService : Service() {
 
         fun togglePause(context: Context) {
             val intent = Intent(context, TtsPlaybackService::class.java).setAction(ACTION_TOGGLE_PAUSE)
+            context.startService(intent)
+        }
+
+        fun tapClause(context: Context, globalClauseIndex: Int) {
+            val intent = Intent(context, TtsPlaybackService::class.java).apply {
+                action = ACTION_TAP_CLAUSE
+                putExtra(EXTRA_CLAUSE_INDEX, globalClauseIndex)
+            }
             context.startService(intent)
         }
 

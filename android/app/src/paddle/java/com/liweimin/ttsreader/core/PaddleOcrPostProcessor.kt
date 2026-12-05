@@ -46,8 +46,9 @@ internal object PaddleOcrPostProcessor {
         imageHeight: Int,
     ): List<Region> {
         require(width > 0 && height > 0 && scores.limit() == width * height)
-        val boxes = detectBoxes(scores, width, height)
+        val rawBoxes = detectBoxes(scores, width, height)
             .sortedWith(compareBy<Box> { it.centerY }.thenBy { it.left })
+        val boxes = filterRaisedSuperscriptBoxes(rawBoxes)
         val lines = mergeSameRow(boxes)
         return lines.map { line ->
             val margin = (line.width.toFloat() * line.height * UNCLIP_RATIO /
@@ -119,6 +120,30 @@ internal object PaddleOcrPostProcessor {
             }
         }
         return boxes
+    }
+
+    /**
+     * 过滤 AI 回答中常见的独立极小上角标框（如紧贴句末右上角悬浮的微型引用编号）：
+     * 必须同时满足：高度 <= 宿主行高 60%、宽度紧凑、中心明显位于宿主上半部且底边不到主行底部、
+     * 紧贴宿主右侧或行内右上角，确保绝不误伤句号/逗号（偏下）或正常短字（如“一”居中）。
+     */
+    internal fun filterRaisedSuperscriptBoxes(boxes: List<Box>): List<Box> {
+        if (boxes.size < 2) return boxes
+        return boxes.filter { candidate ->
+            val isSuperscript = boxes.any { host ->
+                if (host === candidate) return@any false
+                if (host.height < 6) return@any false
+                val clearlyShorter = candidate.height * 10 <= host.height * 6
+                val compactWidth = candidate.width * 10 <= host.height * 16
+                val raisedUpperHalf = candidate.centerY < host.top + (host.height * 42) / 100 &&
+                    candidate.bottom <= host.top + (host.height * 68) / 100 &&
+                    candidate.top >= host.top - host.height / 2
+                val horizontallyAdjacent = candidate.left >= host.left &&
+                    candidate.left <= host.right + (host.height * 13) / 10
+                clearlyShorter && compactWidth && raisedUpperHalf && horizontallyAdjacent
+            }
+            !isSuperscript
+        }
     }
 
     private fun mergeSameRow(boxes: List<Box>): List<Box> {

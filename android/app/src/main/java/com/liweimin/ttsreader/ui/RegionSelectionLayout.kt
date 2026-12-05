@@ -18,6 +18,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.liweimin.ttsreader.core.AppLogger
 import com.liweimin.ttsreader.core.HighlightColorTheme
+import com.liweimin.ttsreader.core.InteractiveClause
 import com.liweimin.ttsreader.core.TextBox
 import com.liweimin.ttsreader.service.PlaybackPhase
 import kotlin.math.abs
@@ -26,23 +27,33 @@ import kotlin.math.min
 
 /**
  * 全屏截屏框选与静止高亮跟读视图：
- * - 框选态：拖动框选目标文字，松手后自动交给 OCR 朗读；
- * - 跟读态（开启高亮跟读时）：原地保持截屏画面静止，根据朗读进度高亮当前短句，
- *   支持自动检测选区深浅背景并适配清透天青 / 暖琥珀荧光两套配色；轻点屏幕任意处立刻停止并退出。
+ * - 像素级 1:1 锁定底层真实画面，进入与退出零缩放、零抖动；
+ * - 选区框外（或选区内纯空白）：轻点切换总体「暂停 / 继续顺序连读」；
+ * - 选区框内命中某句文字（含上下 8dp 拇指容错热区）：
+ *   - 播放中点击 → 立即跳转并从该句继续顺序往后连读；
+ *   - 暂停中点击 → 单句点读该句，读完自动停住留在暂停态；
+ * - 底部上滑回桌面手势 → 立刻彻底停止并关闭静止画面。
  */
 internal class RegionSelectionLayout(
     context: Context,
     screenBitmap: Bitmap,
     private val highlightTheme: HighlightColorTheme,
+    private val initialActiveRectInBitmap: Rect? = null,
     onSelection: (cropped: Bitmap, cropLeft: Int, cropTop: Int) -> Unit,
     onCancel: () -> Unit,
     onTogglePause: () -> Unit,
+    onTapClause: (Int) -> Unit,
+    onSwitchToManualSelect: () -> Unit,
+    onStopReading: () -> Unit,
 ) : FrameLayout(context) {
 
     private val selectionView: SelectionView
     private val hintView: TextView
     private val cancelView: TextView
+    private val reselectView: TextView
     private var readingMode: Boolean = false
+    private var lastPhase: PlaybackPhase = PlaybackPhase.PREPARING
+    private var lastStatusText: String = ""
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -54,6 +65,17 @@ internal class RegionSelectionLayout(
             onSelection = onSelection,
             onCancel = onCancel,
             onTogglePause = onTogglePause,
+            onTapClause = onTapClause,
+            onStopReading = onStopReading,
+            onPendingTapStateChanged = { waiting ->
+                if (waiting) {
+                    hintView.visibility = View.VISIBLE
+                    hintView.text = "正在定位该句…"
+                    hintView.alpha = 0.90f
+                } else {
+                    updateReadingStatus(lastPhase, lastStatusText)
+                }
+            },
         )
         addView(
             selectionView,
@@ -63,17 +85,23 @@ internal class RegionSelectionLayout(
         hintView = TextView(context).apply {
             text = "拖动框选文字，松手自动朗读"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(18), dp(9), dp(18), dp(9))
             background = buildPillDrawable(
                 fillColor = Color.parseColor("#CC101822"),
                 strokeColor = Color.parseColor("#554FC3F7"),
             )
+            // 朗读态下顶部状态胶囊本身即为大触控区「暂停 / 继续」按钮，解决满屏密排文字找不到空白处的痛点
+            setOnClickListener {
+                if (readingMode) {
+                    onTogglePause()
+                }
+            }
         }
         addView(
             hintView,
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-                .apply { topMargin = dp(48) },
+                .apply { topMargin = dp(44) },
         )
 
         cancelView = TextView(context).apply {
@@ -94,19 +122,77 @@ internal class RegionSelectionLayout(
                 marginEnd = dp(16)
             },
         )
+
+        reselectView = TextView(context).apply {
+            text = "框选"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            background = buildPillDrawable(
+                fillColor = Color.parseColor("#B8101822"),
+                strokeColor = Color.parseColor("#55FFFFFF"),
+            )
+            visibility = View.GONE
+            setOnClickListener {
+                if (readingMode) {
+                    onSwitchToManualSelect()
+                }
+            }
+        }
+        addView(
+            reselectView,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(94)
+                marginEnd = dp(16)
+            },
+        )
+
+        if (initialActiveRectInBitmap != null) {
+            enterDirectReadingMode(initialActiveRectInBitmap)
+        }
     }
 
     fun enterReadingMode() {
         if (readingMode) return
         readingMode = true
         cancelView.visibility = View.GONE
+        reselectView.visibility = View.VISIBLE
+        reselectView.alpha = 0.85f
         hintView.text = "正在识别框选文字…"
         hintView.alpha = 0.92f
         selectionView.enterReadingMode()
     }
 
+    fun enterDirectReadingMode(activeRectInBitmap: Rect) {
+        readingMode = true
+        cancelView.visibility = View.GONE
+        reselectView.visibility = View.VISIBLE
+        reselectView.alpha = 0.85f
+        hintView.text = "正在极速识别屏幕文字…"
+        hintView.alpha = 0.90f
+        selectionView.enterDirectReadingMode(activeRectInBitmap)
+    }
+
+    /** 原地切回当前静止截屏的手动拖框模式（无需重新截屏，随时自由框选任意区域）。 */
+    fun switchToManualSelectionMode() {
+        readingMode = false
+        reselectView.visibility = View.GONE
+        cancelView.visibility = View.VISIBLE
+        hintView.visibility = View.VISIBLE
+        hintView.text = "拖动框选文字，松手自动朗读"
+        hintView.alpha = 0.94f
+        hintView.background = buildPillDrawable(
+            fillColor = Color.parseColor("#CC101822"),
+            strokeColor = Color.parseColor("#554FC3F7"),
+        )
+        selectionView.exitReadingModeToManualSelect()
+    }
+
     fun updateReadingStatus(phase: PlaybackPhase, statusText: String) {
+        lastPhase = phase
+        lastStatusText = statusText
         if (!readingMode) return
+        if (selectionView.isWaitingForPendingTap()) return
         when (phase) {
             PlaybackPhase.PREPARING -> {
                 hintView.visibility = View.VISIBLE
@@ -116,26 +202,30 @@ internal class RegionSelectionLayout(
 
             PlaybackPhase.SPEAKING -> {
                 hintView.visibility = View.VISIBLE
-                hintView.text = "轻点暂停 · 点耳片停止"
-                hintView.alpha = 0.60f
+                hintView.text = "点亮句暂停 · 点他句跳读 · 点耳片停止"
+                hintView.alpha = 0.66f
                 hintView.background = buildPillDrawable(
-                    fillColor = Color.parseColor("#99101822"),
-                    strokeColor = Color.parseColor("#33FFFFFF"),
+                    fillColor = Color.parseColor("#A6101822"),
+                    strokeColor = Color.parseColor("#44FFFFFF"),
                 )
+                reselectView.visibility = View.VISIBLE
+                reselectView.alpha = 0.64f
             }
 
             PlaybackPhase.PAUSED -> {
                 hintView.visibility = View.VISIBLE
-                hintView.text = "已暂停 · 轻点继续"
-                hintView.alpha = 0.90f
+                hintView.text = "已暂停 · 点亮句继续 · 点他句跳读"
+                hintView.alpha = 0.92f
                 val stroke = when (highlightTheme) {
-                    HighlightColorTheme.CYAN -> Color.parseColor("#884FC3F7")
-                    HighlightColorTheme.AMBER -> Color.parseColor("#88FFD54F")
+                    HighlightColorTheme.CYAN -> Color.parseColor("#994FC3F7")
+                    HighlightColorTheme.AMBER -> Color.parseColor("#99FFD54F")
                 }
                 hintView.background = buildPillDrawable(
-                    fillColor = Color.parseColor("#CC101822"),
+                    fillColor = Color.parseColor("#D8101822"),
                     strokeColor = stroke,
                 )
+                reselectView.visibility = View.VISIBLE
+                reselectView.alpha = 0.90f
             }
 
             PlaybackPhase.IDLE -> Unit
@@ -145,6 +235,14 @@ internal class RegionSelectionLayout(
     fun updateHighlightBoxes(boxes: List<TextBox>) {
         if (!readingMode) return
         selectionView.setHighlightBoxes(boxes)
+    }
+
+    fun updateInteractiveClauses(clauses: List<InteractiveClause>) {
+        selectionView.setInteractiveClauses(clauses)
+    }
+
+    fun updateOcrMorePending(pending: Boolean) {
+        selectionView.setOcrMorePending(pending)
     }
 
     private fun buildPillDrawable(fillColor: Int, strokeColor: Int): GradientDrawable =
@@ -161,6 +259,9 @@ internal class RegionSelectionLayout(
         private val onSelection: (Bitmap, Int, Int) -> Unit,
         private val onCancel: () -> Unit,
         private val onTogglePause: () -> Unit,
+        private val onTapClause: (Int) -> Unit,
+        private val onStopReading: () -> Unit,
+        private val onPendingTapStateChanged: (Boolean) -> Unit,
     ) : View(context) {
         private val selectMaskPaint = Paint().apply {
             color = Color.parseColor("#88000000")
@@ -185,10 +286,12 @@ internal class RegionSelectionLayout(
             style = Paint.Style.FILL
         }
 
-        private val screenBounds = Rect()
+        private val windowLoc = IntArray(2)
+        private val bitmapDestRect = Rect()
         private val selection = RectF()
         private val frozenSelection = RectF()
         private val drawRects = mutableListOf<RectF>()
+        private val clickableClauses = mutableListOf<Pair<Int, List<RectF>>>()
 
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
         private val minWidth = dp(36f)
@@ -196,21 +299,69 @@ internal class RegionSelectionLayout(
         private val highlightRadius = dp(6f)
         private val highlightPadX = dp(4f)
         private val highlightPadY = dp(1.5f)
+        private val clauseHitSlopX = dp(6f)
+        private val clauseHitSlopY = dp(8f)
+        private val bottomGestureZonePx = dp(44f)
+        private val bottomSwipeUpExitPx = dp(36f)
+        private val readingSwipeUpStopPx = dp(56f)
 
         private var dragging = false
         private var startX = 0f
         private var startY = 0f
         private var readingMode = false
+        private var directFullScreenMode = false
+        private var directBitmapRect: Rect? = null
         private var readingTapDownX = 0f
         private var readingTapDownY = 0f
         private var readingTapValid = false
+        private var downInBottomGestureZone = false
+        private var swipeUpStopped = false
+        private var ocrMorePending = false
+        private var hasPendingTap = false
+        private var pendingTapX = 0f
+        private var pendingTapY = 0f
         private var currentBitmapBoxes: List<TextBox> = emptyList()
+        private var currentInteractiveClauses: List<InteractiveClause> = emptyList()
+
+        fun isWaitingForPendingTap(): Boolean = hasPendingTap
 
         fun enterReadingMode() {
             readingMode = true
+            directFullScreenMode = false
             dragging = false
             applyAdaptiveHighlightColors()
+            updateBitmapDestRect()
             rebuildDrawRects()
+            rebuildClickableClauses()
+            invalidate()
+        }
+
+        fun enterDirectReadingMode(activeRectInBitmap: Rect) {
+            readingMode = true
+            directFullScreenMode = true
+            directBitmapRect = Rect(activeRectInBitmap)
+            dragging = false
+            updateBitmapDestRect()
+            syncDirectFrozenSelection()
+            applyAdaptiveHighlightColors()
+            rebuildDrawRects()
+            rebuildClickableClauses()
+            invalidate()
+        }
+
+        fun exitReadingModeToManualSelect() {
+            readingMode = false
+            directFullScreenMode = false
+            directBitmapRect = null
+            dragging = false
+            ocrMorePending = false
+            hasPendingTap = false
+            currentBitmapBoxes = emptyList()
+            currentInteractiveClauses = emptyList()
+            drawRects.clear()
+            clickableClauses.clear()
+            selection.setEmpty()
+            frozenSelection.setEmpty()
             invalidate()
         }
 
@@ -221,19 +372,109 @@ internal class RegionSelectionLayout(
             invalidate()
         }
 
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            super.onSizeChanged(w, h, oldw, oldh)
+        fun setInteractiveClauses(clauses: List<InteractiveClause>) {
+            currentInteractiveClauses = clauses
+            rebuildClickableClauses()
+            if (hasPendingTap) {
+                val hit = findTappedClauseIndex(pendingTapX, pendingTapY)
+                if (hit >= 0) {
+                    clearPendingTap()
+                    onTapClause(hit)
+                }
+            }
+        }
+
+        fun setOcrMorePending(pending: Boolean) {
+            ocrMorePending = pending
+            if (!pending && hasPendingTap) {
+                val tx = pendingTapX
+                val ty = pendingTapY
+                clearPendingTap()
+                val hit = findTappedClauseIndex(tx, ty)
+                if (hit >= 0) {
+                    onTapClause(hit)
+                }
+            }
+        }
+
+        private fun clearPendingTap() {
+            if (hasPendingTap) {
+                hasPendingTap = false
+                onPendingTapStateChanged(false)
+            }
+        }
+
+        private fun syncDirectFrozenSelection() {
+            val rect = directBitmapRect ?: return
+            if (width <= 0 || height <= 0 || screenBitmap.isRecycled || screenBitmap.width <= 0 || screenBitmap.height <= 0) return
+            if (bitmapDestRect.isEmpty) updateBitmapDestRect()
+            val scaleX = bitmapDestRect.width().toFloat() / screenBitmap.width.toFloat()
+            val scaleY = bitmapDestRect.height().toFloat() / screenBitmap.height.toFloat()
+            frozenSelection.set(
+                (bitmapDestRect.left + rect.left * scaleX).coerceIn(0f, width.toFloat()),
+                (bitmapDestRect.top + rect.top * scaleY).coerceIn(0f, height.toFloat()),
+                (bitmapDestRect.left + rect.right * scaleX).coerceIn(0f, width.toFloat()),
+                (bitmapDestRect.top + rect.bottom * scaleY).coerceIn(0f, height.toFloat()),
+            )
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            super.onLayout(changed, left, top, right, bottom)
+            updateBitmapDestRect()
+            if (directFullScreenMode) {
+                syncDirectFrozenSelection()
+                applyAdaptiveHighlightColors()
+            }
             if (readingMode) {
                 rebuildDrawRects()
+                rebuildClickableClauses()
+            }
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            updateBitmapDestRect()
+            if (directFullScreenMode) {
+                syncDirectFrozenSelection()
+                applyAdaptiveHighlightColors()
+            }
+            if (readingMode) {
+                rebuildDrawRects()
+                rebuildClickableClauses()
+            }
+        }
+
+        /**
+         * 将全屏截屏 Bitmap 1:1 像素对齐到物理屏幕坐标：
+         * - 搭配 fitInsetsTypes = 0 时 windowLoc 为 (0, 0) 且宽高完全一致，零压缩零抖动；
+         * - 即使少数机型仍给悬浮窗保留顶部/底部 inset，也按物理原点 (-locX, -locY) 精确对齐，杜绝画面错位。
+         */
+        private fun updateBitmapDestRect() {
+            if (width <= 0 || height <= 0 || screenBitmap.isRecycled || screenBitmap.width <= 0 || screenBitmap.height <= 0) {
+                bitmapDestRect.set(0, 0, width, height)
+                return
+            }
+            getLocationOnScreen(windowLoc)
+            val sameOrientation = (width >= height) == (screenBitmap.width >= screenBitmap.height)
+            val widthClose = abs(width - screenBitmap.width) <= (screenBitmap.width * 0.08f)
+            if (sameOrientation && widthClose) {
+                bitmapDestRect.set(
+                    -windowLoc[0],
+                    -windowLoc[1],
+                    -windowLoc[0] + screenBitmap.width,
+                    -windowLoc[1] + screenBitmap.height,
+                )
+            } else {
+                bitmapDestRect.set(0, 0, width, height)
             }
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (screenBitmap.isRecycled) return
+            if (bitmapDestRect.isEmpty) updateBitmapDestRect()
 
-            screenBounds.set(0, 0, width, height)
-            canvas.drawBitmap(screenBitmap, null, screenBounds, null)
+            canvas.drawBitmap(screenBitmap, null, bitmapDestRect, null)
 
             if (readingMode) {
                 drawMaskAround(canvas, frozenSelection, readingMaskPaint)
@@ -273,9 +514,25 @@ internal class RegionSelectionLayout(
                         readingTapDownX = event.x
                         readingTapDownY = event.y
                         readingTapValid = true
+                        swipeUpStopped = false
+                        downInBottomGestureZone = event.y >= height - bottomGestureZonePx
                     }
 
                     MotionEvent.ACTION_MOVE -> {
+                        if (!swipeUpStopped) {
+                            val dx = event.x - readingTapDownX
+                            val dy = event.y - readingTapDownY
+                            val triggeredBottom = downInBottomGestureZone && dy < -bottomSwipeUpExitPx
+                            // 静止跟读态下，屏幕任意位置手指轻轻往上滑（准备翻下一屏）即刻停止并收起浮层留在原软件
+                            val triggeredSwipeUp = dy < -readingSwipeUpStopPx && abs(dy) > abs(dx) * 1.25f
+                            if (triggeredBottom || triggeredSwipeUp) {
+                                swipeUpStopped = true
+                                downInBottomGestureZone = false
+                                readingTapValid = false
+                                onStopReading()
+                                return true
+                            }
+                        }
                         if (readingTapValid &&
                             (abs(event.x - readingTapDownX) > touchSlop * 2 || abs(event.y - readingTapDownY) > touchSlop * 2)
                         ) {
@@ -284,14 +541,25 @@ internal class RegionSelectionLayout(
                     }
 
                     MotionEvent.ACTION_UP -> {
-                        if (readingTapValid) {
-                            readingTapValid = false
-                            onTogglePause()
+                        val wasTap = readingTapValid && !swipeUpStopped
+                        readingTapValid = false
+                        downInBottomGestureZone = false
+                        swipeUpStopped = false
+                        if (wasTap) {
+                            handleReadingTap(event.x, event.y)
                         }
                     }
 
                     MotionEvent.ACTION_CANCEL -> {
+                        // 系统全面屏底部上滑回桌面/多任务时，SystemUI 会拦截手势并下发 ACTION_CANCEL；
+                        // 此时自动停止并关闭静止画面，让用户丝滑回到桌面。
+                        val wasBottomHomeSwipe = downInBottomGestureZone && !swipeUpStopped
                         readingTapValid = false
+                        downInBottomGestureZone = false
+                        swipeUpStopped = false
+                        if (wasBottomHomeSwipe) {
+                            onStopReading()
+                        }
                     }
                 }
                 return true
@@ -328,6 +596,70 @@ internal class RegionSelectionLayout(
             return true
         }
 
+        private fun handleReadingTap(tapX: Float, tapY: Float) {
+            if (!frozenSelection.isEmpty && !frozenSelection.contains(tapX, tapY)) {
+                // 点击选区框外（或全屏模式的顶/底裁切留边）→ 切换总体暂停/继续
+                clearPendingTap()
+                onTogglePause()
+                return
+            }
+
+            // 点击阅读区域内部：优先命中带 8dp 舒适热区的文字短句 → 立刻跳到该句连续往后读
+            val hitClauseIdx = findTappedClauseIndex(tapX, tapY)
+            if (hitClauseIdx >= 0) {
+                clearPendingTap()
+                onTapClause(hitClauseIdx)
+                return
+            }
+
+            // 全屏两段式识别期间，若用户手速极快提前点了还在后台识字的下半屏，记住点击坐标待 0.3s 认完自动跳读
+            if (ocrMorePending) {
+                val maxKnownBottom = clickableClauses.maxOfOrNull { pair ->
+                    pair.second.maxOfOrNull { it.bottom } ?: 0f
+                } ?: 0f
+                if (tapY > maxKnownBottom + clauseHitSlopY) {
+                    pendingTapX = tapX
+                    pendingTapY = tapY
+                    hasPendingTap = true
+                    onPendingTapStateChanged(true)
+                    return
+                }
+            }
+
+            // 点击非文字纯空白处 → 切换暂停/继续
+            clearPendingTap()
+            onTogglePause()
+        }
+
+        private fun findTappedClauseIndex(tapX: Float, tapY: Float): Int {
+            var bestClauseIdx = -1
+            var bestDist = Float.MAX_VALUE
+            for ((globalIdx, rects) in clickableClauses) {
+                for (r in rects) {
+                    if (tapX in (r.left - clauseHitSlopX)..(r.right + clauseHitSlopX) &&
+                        tapY in (r.top - clauseHitSlopY)..(r.bottom + clauseHitSlopY)
+                    ) {
+                        val dy = when {
+                            tapY < r.top -> r.top - tapY
+                            tapY > r.bottom -> tapY - r.bottom
+                            else -> 0f
+                        }
+                        val dx = when {
+                            tapX < r.left -> r.left - tapX
+                            tapX > r.right -> tapX - r.right
+                            else -> 0f
+                        }
+                        val dist = dy * 2f + dx
+                        if (dist < bestDist) {
+                            bestDist = dist
+                            bestClauseIdx = globalIdx
+                        }
+                    }
+                }
+            }
+            return bestClauseIdx
+        }
+
         private fun updateSelection(event: MotionEvent) {
             val x = event.x.coerceIn(0f, width.toFloat())
             val y = event.y.coerceIn(0f, height.toFloat())
@@ -351,13 +683,16 @@ internal class RegionSelectionLayout(
                 onCancel()
                 return
             }
+            if (bitmapDestRect.isEmpty) updateBitmapDestRect()
 
-            val scaleX = screenBitmap.width.toFloat() / width
-            val scaleY = screenBitmap.height.toFloat() / height
-            val left = (selection.left * scaleX).toInt().coerceIn(0, screenBitmap.width - 1)
-            val top = (selection.top * scaleY).toInt().coerceIn(0, screenBitmap.height - 1)
-            val right = (selection.right * scaleX).toInt().coerceIn(left + 1, screenBitmap.width)
-            val bottom = (selection.bottom * scaleY).toInt().coerceIn(top + 1, screenBitmap.height)
+            val destW = bitmapDestRect.width().coerceAtLeast(1).toFloat()
+            val destH = bitmapDestRect.height().coerceAtLeast(1).toFloat()
+            val scaleX = screenBitmap.width.toFloat() / destW
+            val scaleY = screenBitmap.height.toFloat() / destH
+            val left = ((selection.left - bitmapDestRect.left) * scaleX).toInt().coerceIn(0, screenBitmap.width - 1)
+            val top = ((selection.top - bitmapDestRect.top) * scaleY).toInt().coerceIn(0, screenBitmap.height - 1)
+            val right = ((selection.right - bitmapDestRect.left) * scaleX).toInt().coerceIn(left + 1, screenBitmap.width)
+            val bottom = ((selection.bottom - bitmapDestRect.top) * scaleY).toInt().coerceIn(top + 1, screenBitmap.height)
             val cropWidth = right - left
             val cropHeight = bottom - top
             if (cropWidth < 16 || cropHeight < 16) {
@@ -376,24 +711,41 @@ internal class RegionSelectionLayout(
             onSelection(cropped, left, top)
         }
 
-        private fun rebuildDrawRects() {
-            drawRects.clear()
-            if (width <= 0 || height <= 0 || screenBitmap.isRecycled || screenBitmap.width <= 0 || screenBitmap.height <= 0) {
-                return
-            }
-            val scaleX = width.toFloat() / screenBitmap.width.toFloat()
-            val scaleY = height.toFloat() / screenBitmap.height.toFloat()
+        private fun bitmapBoxToViewRect(box: TextBox, withHighlightPadding: Boolean): RectF? {
+            if (screenBitmap.isRecycled || screenBitmap.width <= 0 || screenBitmap.height <= 0) return null
+            if (bitmapDestRect.isEmpty) updateBitmapDestRect()
+            val scaleX = bitmapDestRect.width().toFloat() / screenBitmap.width.toFloat()
+            val scaleY = bitmapDestRect.height().toFloat() / screenBitmap.height.toFloat()
+            val padX = if (withHighlightPadding) highlightPadX else 0f
+            val padY = if (withHighlightPadding) highlightPadY else 0f
             val minLeft = if (frozenSelection.isEmpty) 0f else frozenSelection.left
             val minTop = if (frozenSelection.isEmpty) 0f else frozenSelection.top
             val maxRight = if (frozenSelection.isEmpty) width.toFloat() else frozenSelection.right
             val maxBottom = if (frozenSelection.isEmpty) height.toFloat() else frozenSelection.bottom
 
+            val l = (bitmapDestRect.left + box.left * scaleX - padX).coerceIn(minLeft, maxRight)
+            val t = (bitmapDestRect.top + box.top * scaleY - padY).coerceIn(minTop, maxBottom)
+            val r = (bitmapDestRect.left + box.right * scaleX + padX).coerceIn(l + 2f, maxRight)
+            val b = (bitmapDestRect.top + box.bottom * scaleY + padY).coerceIn(t + 2f, maxBottom)
+            return RectF(l, t, r, b)
+        }
+
+        private fun rebuildDrawRects() {
+            drawRects.clear()
+            if (width <= 0 || height <= 0) return
             for (box in currentBitmapBoxes) {
-                val l = (box.left * scaleX - highlightPadX).coerceIn(minLeft, maxRight)
-                val t = (box.top * scaleY - highlightPadY).coerceIn(minTop, maxBottom)
-                val r = (box.right * scaleX + highlightPadX).coerceIn(l + 2f, maxRight)
-                val b = (box.bottom * scaleY + highlightPadY).coerceIn(t + 2f, maxBottom)
-                drawRects.add(RectF(l, t, r, b))
+                bitmapBoxToViewRect(box, withHighlightPadding = true)?.let { drawRects.add(it) }
+            }
+        }
+
+        private fun rebuildClickableClauses() {
+            clickableClauses.clear()
+            if (width <= 0 || height <= 0) return
+            for (clause in currentInteractiveClauses) {
+                val rects = clause.boxes.mapNotNull { bitmapBoxToViewRect(it, withHighlightPadding = false) }
+                if (rects.isNotEmpty()) {
+                    clickableClauses.add(clause.globalIndex to rects)
+                }
             }
         }
 
@@ -421,13 +773,14 @@ internal class RegionSelectionLayout(
 
         private fun detectDarkSelectionBackground(): Boolean {
             if (screenBitmap.isRecycled || width <= 0 || height <= 0) return false
+            if (bitmapDestRect.isEmpty) updateBitmapDestRect()
             val area = if (frozenSelection.isEmpty) RectF(0f, 0f, width.toFloat(), height.toFloat()) else frozenSelection
-            val scaleX = screenBitmap.width.toFloat() / width
-            val scaleY = screenBitmap.height.toFloat() / height
-            val left = (area.left * scaleX).toInt().coerceIn(0, screenBitmap.width - 1)
-            val top = (area.top * scaleY).toInt().coerceIn(0, screenBitmap.height - 1)
-            val right = (area.right * scaleX).toInt().coerceIn(left + 1, screenBitmap.width)
-            val bottom = (area.bottom * scaleY).toInt().coerceIn(top + 1, screenBitmap.height)
+            val scaleX = screenBitmap.width.toFloat() / bitmapDestRect.width().coerceAtLeast(1).toFloat()
+            val scaleY = screenBitmap.height.toFloat() / bitmapDestRect.height().coerceAtLeast(1).toFloat()
+            val left = ((area.left - bitmapDestRect.left) * scaleX).toInt().coerceIn(0, screenBitmap.width - 1)
+            val top = ((area.top - bitmapDestRect.top) * scaleY).toInt().coerceIn(0, screenBitmap.height - 1)
+            val right = ((area.right - bitmapDestRect.left) * scaleX).toInt().coerceIn(left + 1, screenBitmap.width)
+            val bottom = ((area.bottom - bitmapDestRect.top) * scaleY).toInt().coerceIn(top + 1, screenBitmap.height)
 
             var lumSum = 0.0
             var count = 0

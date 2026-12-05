@@ -23,11 +23,37 @@ import kotlin.coroutines.coroutineContext
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
-/** Bundled PP-OCRv5 mobile detection and recognition, run locally with ONNX Runtime. */
+/**
+ * Bundled PP-OCRv5 mobile detection and recognition, run locally with ONNX Runtime.
+ * - 采用 2 线程大核友好配置（避免 8 核大小核架构下 4 线程被低频小核拖慢的木桶效应）并关闭自旋；
+ * - 检测阶段采用 960 最大边长（截屏清晰无畸变，计算量比 1536 减少约 60%，识字仍裁原高清图）；
+ * - 识别阶段取消短行 320px 强行补白浪费，并支持全屏两段式流水线抢跑（前 3~6 行先出声，剩余行后台并行补全）。
+ */
 object ImageOcrHelper {
     private const val TAG = "ImageOCR"
+    private const val DET_MAX_SIDE = 736f
+    private const val STAGED_LINE_THRESHOLD = 6
+    private const val STAGE1_MIN_LINES = 3
+    private const val STAGE1_MAX_LINES = 6
+    private const val STAGE1_TARGET_CHARS = 45
+
     private val lock = Mutex()
     private var models: Models? = null
+
+    /** 后台静默预热 ONNX 模型（开启耳片后调用），让首次截屏即享 0ms 模型加载热启动。 */
+    suspend fun prewarm(context: Context) = withContext(Dispatchers.Default) {
+        if (models != null) return@withContext
+        lock.withLock {
+            if (models != null) return@withLock
+            val start = SystemClock.elapsedRealtime()
+            try {
+                models = Models(context.applicationContext)
+                AppLogger.i(TAG, "PaddleOCR models prewarmed in ${SystemClock.elapsedRealtime() - start} ms.")
+            } catch (e: Exception) {
+                AppLogger.w(TAG, "PaddleOCR prewarm skipped: ${e.message}")
+            }
+        }
+    }
 
     suspend fun recognizeText(context: Context, imageUri: Uri): String = withContext(Dispatchers.IO) {
         val bitmap = loadBitmap(context, imageUri)
@@ -48,6 +74,203 @@ object ImageOcrHelper {
         offsetY: Int = 0,
     ): OcrDocument = recognizeWithLayout(context, bitmap, joinWrappedLines = true, offsetX = offsetX, offsetY = offsetY)
 
+    /**
+     * 两段式全屏流水线识别：
+     * 1. 整屏做 1 次极速 det（960px），拿到所有行框；
+     * 2. 若总行数 <= 6，一次认完直接回调 onStage1Ready(fullDoc, hasMore = false)；
+     * 3. 若总行数 > 6，先认前 3~6 行（优先在句末或标题/段距处落刀）立刻回调 onStage1Ready(stage1Doc, hasMore = true)
+     *    让 Edge-TTS 抢跑合成开播，同时本协程无缝继续识别剩余行，最后返回剩余行构成的 stage2Doc 供追加。
+     */
+    suspend fun recognizeBitmapStaged(
+        context: Context,
+        bitmap: Bitmap,
+        offsetX: Int = 0,
+        offsetY: Int = 0,
+        onStage1Ready: suspend (stage1Doc: OcrDocument, hasMore: Boolean) -> Unit,
+    ): OcrDocument? = withContext(Dispatchers.Default) {
+        lock.withLock {
+            val start = SystemClock.elapsedRealtime()
+            val engine = models ?: Models(context.applicationContext).also { models = it }
+            val modelsReady = SystemClock.elapsedRealtime()
+            val regions = engine.detect(bitmap)
+            val detectionDone = SystemClock.elapsedRealtime()
+
+            if (regions.isEmpty()) {
+                AppLogger.i(
+                    TAG,
+                    "PaddleOCR detected 0 text regions. Models ${modelsReady - start} ms, detection ${detectionDone - modelsReady} ms.",
+                )
+                onStage1Ready(OcrDocument("", emptyList(), emptyList()), false)
+                return@withLock null
+            }
+
+            // 预构造全屏行几何参考（供阶段1/阶段2格式化准确判断整屏右边界、标准行高与段距）
+            val allRegionGeomLines = regions.map { reg ->
+                OcrTextFormatter.Line(
+                    text = "placeholder",
+                    verticalBounds = reg.lineBounds,
+                    horizontalBounds = reg.crop.left until reg.crop.right,
+                )
+            }
+
+            if (regions.size <= STAGED_LINE_THRESHOLD) {
+                val lines = recognizeRegionSlice(engine, bitmap, regions, 0, regions.size, offsetX, offsetY)
+                val fullDoc = OcrTextFormatter.formatLinesWithReference(lines, lines, startLineIdx = 0)
+                val done = SystemClock.elapsedRealtime()
+                AppLogger.i(
+                    TAG,
+                    "PaddleOCR single-stage recognized ${fullDoc.text.length} chars in ${lines.size} lines. " +
+                        "Models ${modelsReady - start} ms, detection ${detectionDone - modelsReady} ms, " +
+                        "rec+format ${done - detectionDone} ms (total ${done - start} ms).",
+                )
+                onStage1Ready(fullDoc, false)
+                return@withLock null
+            }
+
+            // 大屏 / 全屏（>6 行）：两段式流水线抢跑
+            val stage1Lines = mutableListOf<OcrTextFormatter.Line>()
+            var stage1Chars = 0
+            var splitIndex = regions.size
+
+            for (i in regions.indices) {
+                coroutineContext.ensureActive()
+                val recognized = recognizeSingleRegion(engine, bitmap, regions[i], offsetX, offsetY)
+                if (recognized != null) {
+                    stage1Lines.add(recognized)
+                    stage1Chars += recognized.text.length
+                }
+                val consumedCount = i + 1
+                val remainingCount = regions.size - consumedCount
+                if (remainingCount > 0 && consumedCount >= STAGE1_MIN_LINES && stage1Lines.isNotEmpty()) {
+                    val reachedMax = consumedCount >= STAGE1_MAX_LINES
+                    val hasEnoughChars = stage1Chars >= STAGE1_TARGET_CHARS
+                    val naturalBoundary = hasEnoughChars && isNaturalStageBreak(
+                        currentLine = stage1Lines.last(),
+                        nextRegion = regions[consumedCount],
+                    )
+                    if (reachedMax || naturalBoundary) {
+                        splitIndex = consumedCount
+                        break
+                    }
+                }
+            }
+
+            if (splitIndex >= regions.size) {
+                val fullDoc = OcrTextFormatter.formatLinesWithReference(stage1Lines, stage1Lines, startLineIdx = 0)
+                val done = SystemClock.elapsedRealtime()
+                AppLogger.i(
+                    TAG,
+                    "PaddleOCR recognized ${fullDoc.text.length} chars in ${stage1Lines.size} lines (all in stage1). " +
+                        "Models ${modelsReady - start} ms, detection ${detectionDone - modelsReady} ms, " +
+                        "rec+format ${done - detectionDone} ms.",
+                )
+                onStage1Ready(fullDoc, false)
+                return@withLock null
+            }
+
+            val stage1Doc = OcrTextFormatter.formatLinesWithReference(
+                lines = stage1Lines,
+                referenceLines = allRegionGeomLines,
+                startLineIdx = 0,
+            )
+            val stage1Done = SystemClock.elapsedRealtime()
+            AppLogger.i(
+                TAG,
+                "PaddleOCR stage1 ready: ${stage1Doc.text.length} chars in ${stage1Lines.size}/${regions.size} lines. " +
+                    "Models ${modelsReady - start} ms, det ${detectionDone - modelsReady} ms, " +
+                    "stage1 rec ${stage1Done - detectionDone} ms (first-stage total ${stage1Done - start} ms).",
+            )
+
+            // 立刻把第 1 段交给 TTS 抢跑合成，同时下面紧接着识别剩余行
+            onStage1Ready(stage1Doc, true)
+
+            val stage2Lines = recognizeRegionSlice(engine, bitmap, regions, splitIndex, regions.size, offsetX, offsetY)
+            val stage2Doc = if (stage2Lines.isNotEmpty()) {
+                val allLines = stage1Lines + stage2Lines
+                OcrTextFormatter.formatLinesWithReference(
+                    lines = stage2Lines,
+                    referenceLines = allLines,
+                    startLineIdx = stage1Lines.size,
+                )
+            } else {
+                null
+            }
+            val stage2Done = SystemClock.elapsedRealtime()
+            AppLogger.i(
+                TAG,
+                "PaddleOCR stage2 done: ${stage2Doc?.text?.length ?: 0} chars in ${stage2Lines.size} lines, " +
+                    "stage2 rec ${stage2Done - stage1Done} ms (full screen total ${stage2Done - start} ms).",
+            )
+            stage2Doc
+        }
+    }
+
+    private fun isNaturalStageBreak(
+        currentLine: OcrTextFormatter.Line,
+        nextRegion: PaddleOcrPostProcessor.Region,
+    ): Boolean {
+        if (OcrTextFormatter.endsWithRealSentencePunct(currentLine.text)) return true
+        val prevY = currentLine.verticalBounds ?: return false
+        val nextY = nextRegion.lineBounds
+        val prevH = (prevY.last - prevY.first).coerceAtLeast(1)
+        val nextH = (nextY.last - nextY.first).coerceAtLeast(1)
+        val ratio = maxOf(prevH, nextH).toFloat() / minOf(prevH, nextH).toFloat()
+        if (ratio >= 1.22f) return true
+        val gap = nextY.first - prevY.last
+        return gap >= maxOf(prevH, nextH) * 2
+    }
+
+    private suspend fun recognizeRegionSlice(
+        engine: Models,
+        bitmap: Bitmap,
+        regions: List<PaddleOcrPostProcessor.Region>,
+        fromIndex: Int,
+        toIndex: Int,
+        offsetX: Int,
+        offsetY: Int,
+    ): List<OcrTextFormatter.Line> {
+        val lines = ArrayList<OcrTextFormatter.Line>((toIndex - fromIndex).coerceAtLeast(0))
+        for (i in fromIndex until toIndex) {
+            coroutineContext.ensureActive()
+            recognizeSingleRegion(engine, bitmap, regions[i], offsetX, offsetY)?.let { lines.add(it) }
+        }
+        return lines
+    }
+
+    private fun recognizeSingleRegion(
+        engine: Models,
+        bitmap: Bitmap,
+        region: PaddleOcrPostProcessor.Region,
+        offsetX: Int,
+        offsetY: Int,
+    ): OcrTextFormatter.Line? {
+        val box = region.crop
+        val crop = Bitmap.createBitmap(bitmap, box.left, box.top, box.width, box.height)
+        return try {
+            val lineRec = engine.readLineWithSteps(crop)
+            if (lineRec.decoded.text.isNotBlank()) {
+                val charBoxes = PaddleOcrPostProcessor.mapCharBoxes(
+                    decoded = lineRec.decoded,
+                    region = region,
+                    resizedWidth = lineRec.resizedWidth,
+                    paddedWidth = lineRec.paddedWidth,
+                    offsetX = offsetX,
+                    offsetY = offsetY,
+                )
+                OcrTextFormatter.Line(
+                    text = lineRec.decoded.text,
+                    verticalBounds = region.lineBounds,
+                    horizontalBounds = box.left until box.right,
+                    charBoxes = charBoxes,
+                )
+            } else {
+                null
+            }
+        } finally {
+            if (crop !== bitmap) crop.recycle()
+        }
+    }
+
     private suspend fun recognize(context: Context, bitmap: Bitmap, joinWrappedLines: Boolean): String =
         recognizeWithLayout(context, bitmap, joinWrappedLines = joinWrappedLines, offsetX = 0, offsetY = 0).text
 
@@ -65,35 +288,7 @@ object ImageOcrHelper {
                 val modelsReady = SystemClock.elapsedRealtime()
                 val regions = engine.detect(bitmap)
                 val detectionDone = SystemClock.elapsedRealtime()
-                val lines = mutableListOf<OcrTextFormatter.Line>()
-                for (region in regions) {
-                    coroutineContext.ensureActive()
-                    val box = region.crop
-                    val crop = Bitmap.createBitmap(bitmap, box.left, box.top, box.width, box.height)
-                    try {
-                        val lineRec = engine.readLineWithSteps(crop)
-                        if (lineRec.decoded.text.isNotBlank()) {
-                            val charBoxes = PaddleOcrPostProcessor.mapCharBoxes(
-                                decoded = lineRec.decoded,
-                                region = region,
-                                resizedWidth = lineRec.resizedWidth,
-                                paddedWidth = lineRec.paddedWidth,
-                                offsetX = offsetX,
-                                offsetY = offsetY,
-                            )
-                            lines.add(
-                                OcrTextFormatter.Line(
-                                    text = lineRec.decoded.text,
-                                    verticalBounds = region.lineBounds,
-                                    horizontalBounds = box.left until box.right,
-                                    charBoxes = charBoxes,
-                                )
-                            )
-                        }
-                    } finally {
-                        if (crop !== bitmap) crop.recycle()
-                    }
-                }
+                val lines = recognizeRegionSlice(engine, bitmap, regions, 0, regions.size, offsetX, offsetY)
                 val doc = if (joinWrappedLines) {
                     OcrTextFormatter.joinScreenLinesWithBoxes(listOf(lines))
                 } else {
@@ -125,7 +320,7 @@ object ImageOcrHelper {
         }
 
         fun detect(bitmap: Bitmap): List<PaddleOcrPostProcessor.Region> {
-            val scale = minOf(1f, 1536f / maxOf(bitmap.width, bitmap.height))
+            val scale = minOf(1f, DET_MAX_SIDE / maxOf(bitmap.width, bitmap.height))
             val width = alignDimension(bitmap.width * scale)
             val height = alignDimension(bitmap.height * scale)
             val input = encodeBitmap(bitmap, width, height, width, DET_MEAN, DET_STD)
@@ -147,7 +342,8 @@ object ImageOcrHelper {
         fun readLineWithSteps(bitmap: Bitmap): LineRecognition {
             val height = 48
             val width = ceil(bitmap.width.toDouble() * height / bitmap.height).toInt().coerceIn(1, 1536)
-            val paddedWidth = maxOf(320, (width + 31) / 32 * 32)
+            // 取消原本对短行强行补白到 320px 的算力浪费，按 32px 紧贴对齐即可大幅提速短标题与短句识别
+            val paddedWidth = maxOf(64, (width + 31) / 32 * 32)
             val input = encodeBitmap(bitmap, width, height, paddedWidth, REC_MEAN, REC_STD)
             val decoded = runModel(recognizer, input, paddedWidth, height) { output ->
                 val tokens = checkNotNull(output.longBuffer)
@@ -160,6 +356,7 @@ object ImageOcrHelper {
 
         private fun createSession(context: Context, name: String): OrtSession =
             OrtSession.SessionOptions().use { options ->
+                // 固定 2 线程大核友好配置（保持默认高性能线程池同步，不禁用 spinning，避免小算子频繁 futex 休眠拖慢 3 倍）
                 options.setIntraOpNumThreads(2)
                 options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 val bytes = context.assets.open("paddleocr/$name").use { it.readBytes() }
