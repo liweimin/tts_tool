@@ -17,6 +17,7 @@ import android.os.IBinder
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -326,6 +327,11 @@ class FloatingTriggerService : Service() {
                 }
             }
         }
+        scope.launch {
+            settingsRepository.settingsFlow.collectLatest { s ->
+                regionOverlayController.updateSpeechRate(s.speechRate)
+            }
+        }
     }
 
     private fun createHandleOverlay(yFraction: Float, onRight: Boolean) {
@@ -372,7 +378,7 @@ class FloatingTriggerService : Service() {
         var touchStartX = 0f
         var touchStartY = 0f
         var moved = false
-        val touchSlop = dp(10)
+        val touchSlop = dp(14)
         val crossEdgeThreshold = dp(40)
 
         view.setOnTouchListener { _, event ->
@@ -412,6 +418,10 @@ class FloatingTriggerService : Service() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     view.setHandlePressed(false)
                     if (!moved && event.actionMasked == MotionEvent.ACTION_UP) {
+                        try {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        } catch (_: Exception) {
+                        }
                         onHandleTapped()
                     } else {
                         snapToNearestEdge(view, params)
@@ -475,7 +485,7 @@ class FloatingTriggerService : Service() {
             AppLogger.i(TAG, "Edge handle tapped: hiding handle and capturing single screen frame.")
             val settings = settingsRepository.getCurrent()
             view.visibility = View.INVISIBLE
-            delay(80L)
+            delay(50L)
             capturer.captureSingleFrame { bitmap ->
                 if (handleView == null) {
                     bitmap?.recycle()
@@ -486,7 +496,11 @@ class FloatingTriggerService : Service() {
                 } else {
                     handleView?.visibility = View.VISIBLE
                     updateHandleAppearance(PlaybackStateStore.uiState.value.phase)
-                    Toast.makeText(this@FloatingTriggerService, "截屏失败，当前页面可能禁止截屏", Toast.LENGTH_SHORT).show()
+                    if (screenCapturer == null || screenCapturer?.isActive() != true) {
+                        requestInPlaceProjectionRenewal()
+                    } else {
+                        Toast.makeText(this@FloatingTriggerService, "截屏失败，当前页面可能禁止截屏", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -538,6 +552,7 @@ class FloatingTriggerService : Service() {
             bitmap = bitmap,
             keepFrozenAfterSelection = true,
             highlightTheme = settings.highlightColorTheme,
+            initialSpeechRate = settings.speechRate,
             initialActiveRectInBitmap = activeRect,
             onConfirmCrop = { cropped, manualCropLeft, manualCropTop ->
                 TtsPlaybackService.speakBitmap(
@@ -557,6 +572,9 @@ class FloatingTriggerService : Service() {
             },
             onTapClause = { idx ->
                 TtsPlaybackService.tapClause(this@FloatingTriggerService, idx)
+            },
+            onSelectSpeechRate = { rate ->
+                TtsPlaybackService.setSpeechRateAndResume(this@FloatingTriggerService, rate)
             },
             onSwitchToManualSelect = {
                 handleView?.setElevatedOverReadingOverlay(false)

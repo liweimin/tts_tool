@@ -10,10 +10,12 @@ import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import com.liweimin.ttsreader.core.AppLogger
@@ -22,27 +24,29 @@ import com.liweimin.ttsreader.core.InteractiveClause
 import com.liweimin.ttsreader.core.TextBox
 import com.liweimin.ttsreader.service.PlaybackPhase
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 /**
  * 全屏截屏框选与静止高亮跟读视图：
  * - 像素级 1:1 锁定底层真实画面，进入与退出零缩放、零抖动；
- * - 选区框外（或选区内纯空白）：轻点切换总体「暂停 / 继续顺序连读」；
- * - 选区框内命中某句文字（含上下 8dp 拇指容错热区）：
- *   - 播放中点击 → 立即跳转并从该句继续顺序往后连读；
- *   - 暂停中点击 → 单句点读该句，读完自动停住留在暂停态；
- * - 底部上滑回桌面手势 → 立刻彻底停止并关闭静止画面。
+ * - 朗读态彻底清屏（零提示字、零常驻按钮），仅保留细边框与当前句柔和圆角高亮；
+ * - 暂停态在顶部居中安静浮现极简小齿轮图标，点开展开「0.9x / 1.2x / 1.5x 语速 + 框选」；
+ * - 点高亮句暂停/原位继续，点其他句跳读连播，屏幕内轻往上滑立刻停止留在原软件。
  */
 internal class RegionSelectionLayout(
     context: Context,
     screenBitmap: Bitmap,
     private val highlightTheme: HighlightColorTheme,
+    initialSpeechRate: Float = 1.05f,
     private val initialActiveRectInBitmap: Rect? = null,
     onSelection: (cropped: Bitmap, cropLeft: Int, cropTop: Int) -> Unit,
     onCancel: () -> Unit,
     onTogglePause: () -> Unit,
     onTapClause: (Int) -> Unit,
+    onSelectSpeechRate: (Float) -> Unit,
     onSwitchToManualSelect: () -> Unit,
     onStopReading: () -> Unit,
 ) : FrameLayout(context) {
@@ -50,10 +54,32 @@ internal class RegionSelectionLayout(
     private val selectionView: SelectionView
     private val hintView: TextView
     private val cancelView: TextView
-    private val reselectView: TextView
+    private val gearButton: GearIconView
+    private val gearPanel: LinearLayout
+    private val speedOptionViews = mutableListOf<Pair<Float, TextView>>()
     private var readingMode: Boolean = false
+    private var gearExpanded: Boolean = false
+    private var currentSpeechRate: Float = initialSpeechRate
     private var lastPhase: PlaybackPhase = PlaybackPhase.PREPARING
     private var lastStatusText: String = ""
+
+    private val themeAccentColor: Int
+        get() = when (highlightTheme) {
+            HighlightColorTheme.CYAN -> Color.parseColor("#4FC3F7")
+            HighlightColorTheme.AMBER -> Color.parseColor("#FFD54F")
+        }
+
+    private val themeStrokeColor: Int
+        get() = when (highlightTheme) {
+            HighlightColorTheme.CYAN -> Color.parseColor("#884FC3F7")
+            HighlightColorTheme.AMBER -> Color.parseColor("#88FFD54F")
+        }
+
+    private val themeActiveChipFill: Int
+        get() = when (highlightTheme) {
+            HighlightColorTheme.CYAN -> Color.parseColor("#3838BDF8")
+            HighlightColorTheme.AMBER -> Color.parseColor("#38FFD54F")
+        }
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -64,14 +90,23 @@ internal class RegionSelectionLayout(
             highlightTheme = highlightTheme,
             onSelection = onSelection,
             onCancel = onCancel,
-            onTogglePause = onTogglePause,
-            onTapClause = onTapClause,
-            onStopReading = onStopReading,
+            onTogglePause = {
+                performLightHaptic()
+                onTogglePause()
+            },
+            onTapClause = { idx ->
+                performLightHaptic()
+                onTapClause(idx)
+            },
+            onStopReading = {
+                performLightHaptic()
+                onStopReading()
+            },
             onPendingTapStateChanged = { waiting ->
                 if (waiting) {
                     hintView.visibility = View.VISIBLE
                     hintView.text = "正在定位该句…"
-                    hintView.alpha = 0.90f
+                    hintView.alpha = 0.88f
                 } else {
                     updateReadingStatus(lastPhase, lastStatusText)
                 }
@@ -86,22 +121,16 @@ internal class RegionSelectionLayout(
             text = "拖动框选文字，松手自动朗读"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(dp(18), dp(9), dp(18), dp(9))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
             background = buildPillDrawable(
                 fillColor = Color.parseColor("#CC101822"),
                 strokeColor = Color.parseColor("#554FC3F7"),
             )
-            // 朗读态下顶部状态胶囊本身即为大触控区「暂停 / 继续」按钮，解决满屏密排文字找不到空白处的痛点
-            setOnClickListener {
-                if (readingMode) {
-                    onTogglePause()
-                }
-            }
         }
         addView(
             hintView,
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-                .apply { topMargin = dp(44) },
+                .apply { topMargin = dp(46) },
         )
 
         cancelView = TextView(context).apply {
@@ -123,28 +152,106 @@ internal class RegionSelectionLayout(
             },
         )
 
-        reselectView = TextView(context).apply {
-            text = "框选"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(dp(14), dp(7), dp(14), dp(7))
-            background = buildPillDrawable(
-                fillColor = Color.parseColor("#B8101822"),
-                strokeColor = Color.parseColor("#55FFFFFF"),
-            )
+        // 暂停态顶部极简小齿轮（仅暂停时静静出现，朗读时完全隐藏不打扰阅读）
+        gearButton = GearIconView(context, themeStrokeColor).apply {
+            contentDescription = "朗读设置"
             visibility = View.GONE
             setOnClickListener {
-                if (readingMode) {
-                    onSwitchToManualSelect()
+                if (readingMode && lastPhase == PlaybackPhase.PAUSED) {
+                    performLightHaptic()
+                    gearExpanded = true
+                    gearButton.visibility = View.GONE
+                    gearPanel.visibility = View.VISIBLE
+                    refreshSpeedChipStyles()
                 }
             }
         }
         addView(
-            reselectView,
-            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(94)
-                marginEnd = dp(16)
+            gearButton,
+            LayoutParams(dp(40), dp(40), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                topMargin = dp(44)
             },
+        )
+
+        // 点开齿轮后原地横向展开的极简控制条：[ 0.9x | 1.2x | 1.5x | 框选 ]
+        gearPanel = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            background = buildPillDrawable(
+                fillColor = Color.parseColor("#E0101822"),
+                strokeColor = themeStrokeColor,
+                radiusDp = 22f,
+            )
+            visibility = View.GONE
+            // 消费面板区域点击，避免误穿透到底层视图
+            isClickable = true
+        }
+
+        val speedPresets = listOf(0.9f to "0.9x", 1.2f to "1.2x", 1.5f to "1.5x")
+        for ((rate, label) in speedPresets) {
+            val chip = TextView(context).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setOnClickListener {
+                    performLightHaptic()
+                    currentSpeechRate = rate
+                    gearExpanded = false
+                    gearPanel.visibility = View.GONE
+                    gearButton.visibility = View.GONE
+                    refreshSpeedChipStyles()
+                    onSelectSpeechRate(rate)
+                }
+            }
+            speedOptionViews.add(rate to chip)
+            gearPanel.addView(
+                chip,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { marginEnd = dp(4) },
+            )
+        }
+
+        // 细竖线分隔语速与框选
+        val divider = View(context).apply {
+            setBackgroundColor(Color.parseColor("#38FFFFFF"))
+        }
+        gearPanel.addView(
+            divider,
+            LinearLayout.LayoutParams(dp(1), dp(16)).apply {
+                marginStart = dp(4)
+                marginEnd = dp(6)
+            },
+        )
+
+        val cropChip = TextView(context).apply {
+            text = "框选"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener {
+                performLightHaptic()
+                gearExpanded = false
+                gearPanel.visibility = View.GONE
+                gearButton.visibility = View.GONE
+                onSwitchToManualSelect()
+            }
+        }
+        gearPanel.addView(
+            cropChip,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        refreshSpeedChipStyles()
+
+        addView(
+            gearPanel,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+                .apply { topMargin = dp(42) },
         )
 
         if (initialActiveRectInBitmap != null) {
@@ -155,28 +262,34 @@ internal class RegionSelectionLayout(
     fun enterReadingMode() {
         if (readingMode) return
         readingMode = true
+        gearExpanded = false
         cancelView.visibility = View.GONE
-        reselectView.visibility = View.VISIBLE
-        reselectView.alpha = 0.85f
-        hintView.text = "正在识别框选文字…"
-        hintView.alpha = 0.92f
+        gearButton.visibility = View.GONE
+        gearPanel.visibility = View.GONE
+        hintView.visibility = View.VISIBLE
+        hintView.text = "正在识别…"
+        hintView.alpha = 0.86f
         selectionView.enterReadingMode()
     }
 
     fun enterDirectReadingMode(activeRectInBitmap: Rect) {
         readingMode = true
+        gearExpanded = false
         cancelView.visibility = View.GONE
-        reselectView.visibility = View.VISIBLE
-        reselectView.alpha = 0.85f
-        hintView.text = "正在极速识别屏幕文字…"
-        hintView.alpha = 0.90f
+        gearButton.visibility = View.GONE
+        gearPanel.visibility = View.GONE
+        hintView.visibility = View.VISIBLE
+        hintView.text = "正在识别…"
+        hintView.alpha = 0.86f
         selectionView.enterDirectReadingMode(activeRectInBitmap)
     }
 
     /** 原地切回当前静止截屏的手动拖框模式（无需重新截屏，随时自由框选任意区域）。 */
     fun switchToManualSelectionMode() {
         readingMode = false
-        reselectView.visibility = View.GONE
+        gearExpanded = false
+        gearButton.visibility = View.GONE
+        gearPanel.visibility = View.GONE
         cancelView.visibility = View.VISIBLE
         hintView.visibility = View.VISIBLE
         hintView.text = "拖动框选文字，松手自动朗读"
@@ -188,6 +301,11 @@ internal class RegionSelectionLayout(
         selectionView.exitReadingModeToManualSelect()
     }
 
+    fun updateSpeechRate(rate: Float) {
+        currentSpeechRate = rate
+        refreshSpeedChipStyles()
+    }
+
     fun updateReadingStatus(phase: PlaybackPhase, statusText: String) {
         lastPhase = phase
         lastStatusText = statusText
@@ -195,40 +313,59 @@ internal class RegionSelectionLayout(
         if (selectionView.isWaitingForPendingTap()) return
         when (phase) {
             PlaybackPhase.PREPARING -> {
+                gearExpanded = false
+                gearButton.visibility = View.GONE
+                gearPanel.visibility = View.GONE
                 hintView.visibility = View.VISIBLE
-                hintView.text = statusText.ifBlank { "正在准备朗读…" }
-                hintView.alpha = 0.88f
+                hintView.text = statusText.ifBlank { "正在准备…" }
+                hintView.alpha = 0.86f
             }
 
             PlaybackPhase.SPEAKING -> {
-                hintView.visibility = View.VISIBLE
-                hintView.text = "点亮句暂停 · 点他句跳读 · 点耳片停止"
-                hintView.alpha = 0.66f
-                hintView.background = buildPillDrawable(
-                    fillColor = Color.parseColor("#A6101822"),
-                    strokeColor = Color.parseColor("#44FFFFFF"),
-                )
-                reselectView.visibility = View.VISIBLE
-                reselectView.alpha = 0.64f
+                // 朗读时彻底清屏：不显示顶部提示文字，不显示任何常驻按钮
+                gearExpanded = false
+                hintView.visibility = View.GONE
+                gearButton.visibility = View.GONE
+                gearPanel.visibility = View.GONE
             }
 
             PlaybackPhase.PAUSED -> {
-                hintView.visibility = View.VISIBLE
-                hintView.text = "已暂停 · 点亮句继续 · 点他句跳读"
-                hintView.alpha = 0.92f
-                val stroke = when (highlightTheme) {
-                    HighlightColorTheme.CYAN -> Color.parseColor("#994FC3F7")
-                    HighlightColorTheme.AMBER -> Color.parseColor("#99FFD54F")
+                // 暂停时也不显示啰嗦提示文字，仅顶部安静浮现极简小齿轮（点开展开语速与框选）
+                hintView.visibility = View.GONE
+                if (gearExpanded) {
+                    gearButton.visibility = View.GONE
+                    gearPanel.visibility = View.VISIBLE
+                    refreshSpeedChipStyles()
+                } else {
+                    gearPanel.visibility = View.GONE
+                    gearButton.visibility = View.VISIBLE
                 }
-                hintView.background = buildPillDrawable(
-                    fillColor = Color.parseColor("#D8101822"),
-                    strokeColor = stroke,
-                )
-                reselectView.visibility = View.VISIBLE
-                reselectView.alpha = 0.90f
             }
 
             PlaybackPhase.IDLE -> Unit
+        }
+    }
+
+    private fun refreshSpeedChipStyles() {
+        for ((preset, tv) in speedOptionViews) {
+            val isActive = abs(currentSpeechRate - preset) <= 0.08f
+            if (isActive) {
+                tv.setTextColor(themeAccentColor)
+                tv.background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(themeActiveChipFill)
+                }
+            } else {
+                tv.setTextColor(Color.parseColor("#D8FFFFFF"))
+                tv.background = null
+            }
+        }
+    }
+
+    private fun performLightHaptic() {
+        try {
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        } catch (_: Exception) {
         }
     }
 
@@ -245,12 +382,66 @@ internal class RegionSelectionLayout(
         selectionView.setOcrMorePending(pending)
     }
 
-    private fun buildPillDrawable(fillColor: Int, strokeColor: Int): GradientDrawable =
+    private fun buildPillDrawable(fillColor: Int, strokeColor: Int, radiusDp: Float = 20f): GradientDrawable =
         GradientDrawable().apply {
-            cornerRadius = dp(20).toFloat()
+            cornerRadius = dp(radiusDp)
             setColor(fillColor)
             setStroke(dp(1), strokeColor)
         }
+
+    /** 自绘极简圆形小齿轮图标（矢量抗锯齿，无 Emoji 字体差异，克制精致）。 */
+    private class GearIconView(
+        context: Context,
+        strokeColor: Int,
+    ) : View(context) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#CC101822")
+        }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = strokeColor
+            strokeWidth = dp(1.1f)
+        }
+        private val gearRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.parseColor("#EEFFFFFF")
+            strokeWidth = dp(2.0f)
+        }
+        private val toothPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.parseColor("#EEFFFFFF")
+            strokeWidth = dp(2.6f)
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            val outerR = min(width, height) * 0.5f - dp(1.5f)
+            canvas.drawCircle(cx, cy, outerR, bgPaint)
+            canvas.drawCircle(cx, cy, outerR, borderPaint)
+
+            // 绘制 8 齿极简齿轮轮廓
+            val ringR = dp(5.2f)
+            val toothInner = ringR + dp(1.1f)
+            val toothOuter = ringR + dp(3.1f)
+            canvas.drawCircle(cx, cy, ringR, gearRingPaint)
+            for (k in 0 until 8) {
+                val angle = Math.toRadians(k * 45.0)
+                val cosA = cos(angle).toFloat()
+                val sinA = sin(angle).toFloat()
+                canvas.drawLine(
+                    cx + cosA * toothInner,
+                    cy + sinA * toothInner,
+                    cx + cosA * toothOuter,
+                    cy + sinA * toothOuter,
+                    toothPaint,
+                )
+            }
+        }
+    }
 
     private class SelectionView(
         context: Context,

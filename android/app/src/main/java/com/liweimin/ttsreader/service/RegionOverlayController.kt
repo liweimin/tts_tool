@@ -26,11 +26,13 @@ class RegionOverlayController(
     private val windowManager: WindowManager,
 ) {
     private var overlayRoot: FrameLayout? = null
+    private var overlayLayoutParams: WindowManager.LayoutParams? = null
     private var selectionLayout: RegionSelectionLayout? = null
     private var currentBitmap: Bitmap? = null
     private var onDismissCallback: (() -> Unit)? = null
     private var onStopReadingCallback: (() -> Unit)? = null
     private var readingMode: Boolean = false
+    private var keepScreenOnApplied: Boolean = false
 
     fun isShowing(): Boolean = overlayRoot != null
 
@@ -40,11 +42,13 @@ class RegionOverlayController(
         bitmap: Bitmap,
         keepFrozenAfterSelection: Boolean,
         highlightTheme: HighlightColorTheme,
+        initialSpeechRate: Float = 1.05f,
         initialActiveRectInBitmap: Rect? = null,
         onConfirmCrop: (cropped: Bitmap, cropLeft: Int, cropTop: Int) -> Unit,
         onEnterReadingMode: () -> Unit,
         onTogglePause: () -> Unit,
         onTapClause: (Int) -> Unit,
+        onSelectSpeechRate: (Float) -> Unit = {},
         onSwitchToManualSelect: () -> Unit = {},
         onStopReading: () -> Unit,
         onDismiss: () -> Unit,
@@ -60,6 +64,7 @@ class RegionOverlayController(
             context = context,
             screenBitmap = bitmap,
             highlightTheme = highlightTheme,
+            initialSpeechRate = initialSpeechRate,
             initialActiveRectInBitmap = initialActiveRectInBitmap,
             onSelection = { cropped, cropLeft, cropTop ->
                 if (keepFrozenAfterSelection) {
@@ -70,6 +75,7 @@ class RegionOverlayController(
                     }
                     readingMode = true
                     layout.enterReadingMode()
+                    setKeepScreenOn(true)
                     onConfirmCrop(ocrBitmap, cropLeft, cropTop)
                     onEnterReadingMode()
                 } else {
@@ -84,10 +90,14 @@ class RegionOverlayController(
             onTapClause = { idx ->
                 if (readingMode) onTapClause(idx)
             },
+            onSelectSpeechRate = { rate ->
+                if (readingMode) onSelectSpeechRate(rate)
+            },
             onSwitchToManualSelect = {
                 if (readingMode) {
                     // 先把 readingMode 切为 false 再通知停止朗读，防止收到 IDLE 状态时误关闭当前静止截屏浮层
                     readingMode = false
+                    setKeepScreenOn(false)
                     layout.switchToManualSelectionMode()
                     onSwitchToManualSelect()
                 }
@@ -142,12 +152,15 @@ class RegionOverlayController(
             )
         }
 
+        val initialKeepScreenOn = initialActiveRectInBitmap != null
+        val baseFlags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            if (initialKeepScreenOn) WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON else 0
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            baseFlags,
             PixelFormat.TRANSLUCENT,
         ).apply {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -162,13 +175,16 @@ class RegionOverlayController(
         }
 
         try {
+            root.keepScreenOn = initialKeepScreenOn
             windowManager.addView(root, params)
             overlayRoot = root
+            overlayLayoutParams = params
             selectionLayout = layout
+            keepScreenOnApplied = initialKeepScreenOn
             root.requestFocus()
             AppLogger.i(
                 TAG,
-                "Full-screen overlay shown (frozenHighlight=$keepFrozenAfterSelection, directFullScreen=${initialActiveRectInBitmap != null}).",
+                "Full-screen overlay shown (frozenHighlight=$keepFrozenAfterSelection, directFullScreen=${initialActiveRectInBitmap != null}, keepScreenOn=$initialKeepScreenOn).",
             )
             if (initialActiveRectInBitmap != null) {
                 onEnterReadingMode()
@@ -193,9 +209,34 @@ class RegionOverlayController(
         selectionLayout?.updateOcrMorePending(pending)
     }
 
+    fun updateSpeechRate(rate: Float) {
+        selectionLayout?.updateSpeechRate(rate)
+    }
+
     fun updateReadingStatus(phase: PlaybackPhase, statusText: String) {
         if (!readingMode) return
+        val shouldKeepAwake = phase == PlaybackPhase.PREPARING || phase == PlaybackPhase.SPEAKING
+        setKeepScreenOn(shouldKeepAwake)
         selectionLayout?.updateReadingStatus(phase, statusText)
+    }
+
+    private fun setKeepScreenOn(keepOn: Boolean) {
+        val root = overlayRoot ?: return
+        val params = overlayLayoutParams ?: return
+        if (keepScreenOnApplied == keepOn) return
+        keepScreenOnApplied = keepOn
+        root.keepScreenOn = keepOn
+        if (keepOn) {
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        } else {
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+        }
+        try {
+            windowManager.updateViewLayout(root, params)
+            AppLogger.i(TAG, "Overlay keepScreenOn=$keepOn")
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "Failed to update overlay keepScreenOn=$keepOn", e)
+        }
     }
 
     private fun stopReadingAndDismiss() {
@@ -206,6 +247,8 @@ class RegionOverlayController(
 
     fun dismiss(recycleBitmap: Boolean = true) {
         readingMode = false
+        keepScreenOnApplied = false
+        overlayLayoutParams = null
         selectionLayout = null
         onStopReadingCallback = null
 

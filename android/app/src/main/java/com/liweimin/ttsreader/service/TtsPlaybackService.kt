@@ -87,6 +87,9 @@ class TtsPlaybackService : Service() {
     @Volatile
     private var latestSettings: UserSettings = UserSettings()
 
+    @Volatile
+    private var activeDynamicPlaylist: DynamicPlaylist? = null
+
     private data class JumpRequest(
         val globalClauseIndex: Int,
         val continuous: Boolean,
@@ -141,6 +144,14 @@ class TtsPlaybackService : Service() {
         fun size(): Int = synchronized(lock) { entries.size }
 
         fun getOrNull(index: Int): ChunkEntry? = synchronized(lock) { entries.getOrNull(index) }
+
+        /** 切换语速后清空旧语速合成缓存，确保当前屏立刻按新语速重新原生合成发声。 */
+        fun invalidateSynthesisCache() = synchronized(lock) {
+            for (i in synthesisJobs.indices) {
+                synthesisJobs[i]?.cancel()
+                synthesisJobs[i] = null
+            }
+        }
 
         fun getOrStartSynthesis(
             idx: Int,
@@ -225,6 +236,13 @@ class TtsPlaybackService : Service() {
                 }
             }
 
+            ACTION_SET_SPEECH_RATE -> {
+                val rate = intent.getFloatExtra(EXTRA_SPEECH_RATE, -1f)
+                if (rate in 0.6f..2.0f) {
+                    handleSetSpeechRateAndResume(rate)
+                }
+            }
+
             ACTION_STOP -> stopPlaybackAndIdle()
             else -> {
                 if (PlaybackStateStore.uiState.value.phase == PlaybackPhase.IDLE) {
@@ -294,7 +312,10 @@ class TtsPlaybackService : Service() {
                 latestSettings = settings
                 val online = isNetworkAvailable()
                 val useEdgeEngine = settings.engine == TtsEngineType.EDGE && online
-                if (settings.engine == TtsEngineType.EDGE && !online) {
+                if (useEdgeEngine) {
+                    // 截屏跑 OCR 期间并行预热 Edge-TTS DNS/TLS 连接，首句合成再快一拍
+                    launch(Dispatchers.IO) { EdgeTtsClient.prewarmConnection() }
+                } else if (settings.engine == TtsEngineType.EDGE && !online) {
                     AppLogger.i(TAG, "No active internet connection detected; switching immediately to local offline TTS.")
                 }
 
@@ -302,14 +323,15 @@ class TtsPlaybackService : Service() {
                     useEdgeEngine = useEdgeEngine,
                     requestBoundaries = request.trackHighlight,
                 )
+                activeDynamicPlaylist = playlist
                 var remainingMaxChars = settings.maxChars
                 val accumulatedSpoken = StringBuilder()
                 var anyTranslated = false
 
                 suspend fun prepareAndAppendStage(rawDoc: OcrDocument, isStage1: Boolean): Int {
                     if (!isGenActive(gen) || rawDoc.text.isBlank() || remainingMaxChars <= 0) return 0
-                    var activeDoc: OcrDocument? = trimAndCapDocument(rawDoc, remainingMaxChars)
-                    var processed = activeDoc?.text.orEmpty()
+                    var activeDoc: OcrDocument = trimAndCapDocument(rawDoc, remainingMaxChars)
+                    var processed = activeDoc.text
                     if (processed.isBlank()) return 0
                     remainingMaxChars = (remainingMaxChars - processed.length).coerceAtLeast(0)
 
@@ -319,13 +341,11 @@ class TtsPlaybackService : Service() {
                                 it.copy(phase = PlaybackPhase.PREPARING, statusText = "检测到英文，正在翻译…")
                             }
                         }
-                        val aligned = TextTranslator.translateToChineseAligned(processed)
+                        val translated = TextTranslator.translateMixedDocument(activeDoc)
                         if (!isGenActive(gen)) return 0
-                        if (aligned != null && aligned.translatedText.isNotBlank()) {
-                            activeDoc = activeDoc?.let { origDoc ->
-                                ReadHighlightAligner.mapTranslatedDocument(origDoc, aligned.translatedText, aligned.pairs)
-                            }
-                            processed = aligned.translatedText
+                        if (translated != null && translated.translatedAny && translated.document.text.isNotBlank()) {
+                            activeDoc = translated.document
+                            processed = translated.document.text
                             anyTranslated = true
                         }
                     }
@@ -362,8 +382,8 @@ class TtsPlaybackService : Service() {
                                 val job = playlist.getOrStartSynthesis(
                                     idx = prefetchIdx,
                                     scope = serviceScope,
-                                    voiceId = settings.edgeVoice,
-                                    speechRate = settings.speechRate,
+                                    voiceId = latestSettings.edgeVoice,
+                                    speechRate = latestSettings.speechRate,
                                     isOnline = ::isNetworkAvailable,
                                 )
                                 AppLogger.i(TAG, "Prefetching stage2 TTS chunk #${prefetchIdx + 1}/$stage2EndIdx in background.")
@@ -396,7 +416,7 @@ class TtsPlaybackService : Service() {
                             PlaybackStateStore.updateState {
                                 it.copy(
                                     phase = PlaybackPhase.PREPARING,
-                                    statusText = if (useEdgeEngine) "正在合成语音…" else "离线直读准备中…",
+                                    statusText = if (useEdgeEngine) "正在合成语音…" else "无网 · 离线语音准备中…",
                                     currentChunk = 1,
                                     totalChunks = playlist.size(),
                                 )
@@ -533,8 +553,8 @@ class TtsPlaybackService : Service() {
                 playlist.getOrStartSynthesis(
                     idx = currentChunkIdx + 1,
                     scope = serviceScope,
-                    voiceId = settings.edgeVoice,
-                    speechRate = settings.speechRate,
+                    voiceId = latestSettings.edgeVoice,
+                    speechRate = latestSettings.speechRate,
                     isOnline = ::isNetworkAvailable,
                 )
             }
@@ -543,8 +563,8 @@ class TtsPlaybackService : Service() {
                 playlist.getOrStartSynthesis(
                     idx = currentChunkIdx,
                     scope = serviceScope,
-                    voiceId = settings.edgeVoice,
-                    speechRate = settings.speechRate,
+                    voiceId = latestSettings.edgeVoice,
+                    speechRate = latestSettings.speechRate,
                     isOnline = ::isNetworkAvailable,
                 )?.await()
             } else {
@@ -711,16 +731,25 @@ class TtsPlaybackService : Service() {
                 PlaybackStateStore.updateState {
                     it.copy(phase = PlaybackPhase.PREPARING, statusText = "检测到英文，正在翻译…")
                 }
-                val aligned = TextTranslator.translateToChineseAligned(processed)
-                if (!isGenActive(gen)) return
-                if (aligned != null && aligned.translatedText.isNotBlank()) {
-                    activeDoc = activeDoc?.let { origDoc ->
-                        ReadHighlightAligner.mapTranslatedDocument(origDoc, aligned.translatedText, aligned.pairs)
+                if (activeDoc != null) {
+                    val translated = TextTranslator.translateMixedDocument(activeDoc)
+                    if (!isGenActive(gen)) return
+                    if (translated != null && translated.translatedAny && translated.document.text.isNotBlank()) {
+                        activeDoc = translated.document
+                        processed = translated.document.text
+                        wasTranslated = true
+                    } else {
+                        AppLogger.w(TAG, "Translation failed, falling back to original English text.")
                     }
-                    processed = aligned.translatedText
-                    wasTranslated = true
                 } else {
-                    AppLogger.w(TAG, "Translation failed, falling back to original English text.")
+                    val (translatedPlain, didTranslate) = TextTranslator.translateMixedPlainText(processed)
+                    if (!isGenActive(gen)) return
+                    if (didTranslate && translatedPlain.isNotBlank()) {
+                        processed = translatedPlain
+                        wasTranslated = true
+                    } else {
+                        AppLogger.w(TAG, "Translation failed, falling back to original English text.")
+                    }
                 }
             }
 
@@ -1301,12 +1330,65 @@ class TtsPlaybackService : Service() {
         pauseTimeoutJob = null
     }
 
+    /**
+     * 暂停态齿轮面板切换语速（0.9x / 1.2x / 1.5x）：
+     * 1. 立即保存为新的默认语速；
+     * 2. 清空当前屏幕旧语速音频缓存，确保当前这一屏就立刻按新语速原生合成发声；
+     * 3. 立即从当前暂停的这一句自动恢复继续朗读（少点一次，丝滑衔接）。
+     */
+    private fun handleSetSpeechRateAndResume(newRate: Float) {
+        val clamped = newRate.coerceIn(0.6f, 2.0f)
+        val oldRate = latestSettings.speechRate
+        latestSettings = latestSettings.copy(speechRate = clamped)
+        serviceScope.launch {
+            settingsRepository.updateSpeechRate(clamped)
+        }
+
+        val phase = PlaybackStateStore.uiState.value.phase
+        if (phase != PlaybackPhase.PAUSED && phase != PlaybackPhase.SPEAKING) return
+
+        val resumeClauseIdx = currentActiveClauseIndex.coerceIn(0, (activeGlobalClauses.size - 1).coerceAtLeast(0))
+        val rateChanged = kotlin.math.abs(oldRate - clamped) >= 0.01f
+
+        cancelPauseTimeout()
+        lastAuditionedClauseIndex = -1
+        pausedFlow.value = false
+
+        if (!rateChanged) {
+            if (phase == PlaybackPhase.PAUSED) {
+                togglePausePlayback()
+            }
+            return
+        }
+
+        val playlist = activeDynamicPlaylist
+        if (playlist != null) {
+            playlist.invalidateSynthesisCache()
+            PlaybackStateStore.updateState {
+                it.copy(phase = PlaybackPhase.PREPARING, statusText = "切换语速 ${clamped}x…")
+            }
+            if (activeGlobalClauses.isNotEmpty()) {
+                currentActiveClauseIndex = resumeClauseIdx
+                PlaybackStateStore.updateHighlightBoxes(activeGlobalClauses[resumeClauseIdx].boxes)
+                requestJump(resumeClauseIdx, continuous = true)
+            } else {
+                signalCommand()
+                audioPlayer.interruptCurrentChunkForJump()
+                audioPlayer.interruptLocalTts()
+            }
+            AppLogger.i(TAG, "Speech rate switched to ${clamped}x; cleared cache & resuming from clause #$resumeClauseIdx.")
+        } else if (phase == PlaybackPhase.PAUSED) {
+            togglePausePlayback()
+        }
+    }
+
     private fun resetInteractiveState() {
         pausedFlow.value = false
         currentActiveClauseIndex = -1
         lastAuditionedClauseIndex = -1
         pendingJump = null
         activeGlobalClauses = emptyList()
+        activeDynamicPlaylist = null
     }
 
     private fun trimAndCapDocument(doc: OcrDocument, maxChars: Int): OcrDocument {
@@ -1409,11 +1491,13 @@ class TtsPlaybackService : Service() {
         const val ACTION_SPEAK_BITMAP = "com.liweimin.ttsreader.action.SPEAK_BITMAP"
         const val ACTION_TOGGLE_PAUSE = "com.liweimin.ttsreader.action.TOGGLE_PAUSE"
         const val ACTION_TAP_CLAUSE = "com.liweimin.ttsreader.action.TAP_CLAUSE"
+        const val ACTION_SET_SPEECH_RATE = "com.liweimin.ttsreader.action.SET_SPEECH_RATE"
         const val ACTION_STOP = "com.liweimin.ttsreader.action.STOP"
 
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_SOURCE = "extra_source"
         const val EXTRA_CLAUSE_INDEX = "extra_clause_index"
+        const val EXTRA_SPEECH_RATE = "extra_speech_rate"
 
         fun speak(context: Context, text: String, source: String = "试听") {
             val intent = Intent(context, TtsPlaybackService::class.java).apply {
@@ -1460,6 +1544,14 @@ class TtsPlaybackService : Service() {
             val intent = Intent(context, TtsPlaybackService::class.java).apply {
                 action = ACTION_TAP_CLAUSE
                 putExtra(EXTRA_CLAUSE_INDEX, globalClauseIndex)
+            }
+            context.startService(intent)
+        }
+
+        fun setSpeechRateAndResume(context: Context, speechRate: Float) {
+            val intent = Intent(context, TtsPlaybackService::class.java).apply {
+                action = ACTION_SET_SPEECH_RATE
+                putExtra(EXTRA_SPEECH_RATE, speechRate)
             }
             context.startService(intent)
         }

@@ -48,8 +48,8 @@ class EdgeHandleView(context: Context) : View(context) {
     private val cueRect = RectF()
     private val exclusionRect = Rect()
 
-    val hitboxWidthPx: Int = dp(24f).toInt()
-    val hitboxHeightPx: Int = dp(60f).toInt()
+    val hitboxWidthPx: Int = dp(28f).toInt()
+    val hitboxHeightPx: Int = dp(64f).toInt()
 
     private val visibleWidthPx: Float = dp(12f)
     private val visibleHeightPx: Float = dp(52f)

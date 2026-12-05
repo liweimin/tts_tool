@@ -265,4 +265,28 @@ class CoreLogicTest {
         assertTrue(OcrTextFormatter.endsWithRealSentencePunct("这是一句完整的话。"))
         assertTrue(OcrTextFormatter.endsWithRealSentencePunct("“真的吗？”"))
     }
+
+    @Test
+    fun translatorClassifiesParagraphsAccuratelyForMixedAndShortEnglish() {
+        // 纯英文短标题与正文均应判定翻译，避免首句漏翻
+        assertTrue(TextTranslator.isEnglishParagraph("Quick Start"))
+        assertTrue(TextTranslator.isEnglishParagraph("Summary"))
+        assertTrue(TextTranslator.isEnglishParagraph("Fast reading mode enabled for long articles."))
+        // 孤立短缩写不误翻
+        assertFalse(TextTranslator.isEnglishParagraph("PDF"))
+        assertFalse(TextTranslator.isEnglishParagraph("API"))
+        // 中文主干夹杂多个英文专有名词必须 100% 保护不翻
+        assertFalse(TextTranslator.isEnglishParagraph("关于 General Agent System 的语音评测"))
+        assertFalse(TextTranslator.isEnglishParagraph("今天用 Visual Studio 和 ChatGPT 测试了离线识字。"))
+        // 英文长句前混入极少中文标签仍判为英文段
+        assertTrue(TextTranslator.isEnglishParagraph("原文：The new release makes screen reading much faster and smoother."))
+        // 混合多段文本：中文标题段保留 + 英文正文段识别为需翻译
+        val mixed = "系统提示：以下是英文摘要\nQuick Start\nThis update fixes the first-sentence English translation bug."
+        val ranges = TextTranslator.splitParagraphRanges(mixed)
+        assertEquals(3, ranges.size)
+        assertFalse(TextTranslator.isEnglishParagraph(mixed.substring(ranges[0].first, ranges[0].last + 1)))
+        assertTrue(TextTranslator.isEnglishParagraph(mixed.substring(ranges[1].first, ranges[1].last + 1)))
+        assertTrue(TextTranslator.isEnglishParagraph(mixed.substring(ranges[2].first, ranges[2].last + 1)))
+        assertTrue(TextTranslator.isMostlyEnglish(mixed))
+    }
 }

@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [Android 0.3.6-paddle] - 2026-12-05
+
+### Added & Improved
+- **彻底修复英译中“第一句读英文、后面突然变中文”与指哪读哪首句漏翻**：
+  - `TextTranslator` 升级为**按段落独立语种判定 + 显式 `sl=en` 精准翻译**（`isEnglishParagraph` + `translateMixedDocument`）：短英文标题（如 `Welcome to Chrome`、`Quick Start`）也能稳定翻译，纯英文缩写（`PDF`/`API`）不乱翻，中英夹杂的中文技术段落保持原生混读不被破坏；
+  - `ImageOcrHelper.recognizeBitmapStaged` 升级为**阅读量等效截断单位**（中文 `1.0` / 英文 `0.35`，首段目标 `42` 单位），让英文页第 1 阶段与第 2 阶段都完整按句翻译并无缝衔接。
+- **零干扰纯净朗读态 + 暂停极简小齿轮菜单**：
+  - 进入朗读态（`SPEAKING`）后**隐藏所有顶部操作提示文字并移除常驻右上角「框选」按钮**，画面仅保留高亮色块；仅在约 1 秒识别/合成过渡期极简提示（无网时明确提示「无网 · 离线语音准备中…」）；
+  - 点击高亮句暂停后，顶部居中静默浮现一枚 `40dp` 矢量圆齿轮图标（零文字），轻点展开极简胶囊 **`0.9x | 1.2x | 1.5x | 框选`**：点选倍速自动收起、清旧倍速缓存并**立即从当前暂停句按新原生语速续读**；点「框选」原地切回手动拖框。
+- **彻底修复静止/LTPO 屏点击耳片偶发无反应（截屏超时）**：
+  - `MediaProjectionScreenCapturer` 接通 `VirtualDisplay` 瞬间于屏幕左上角自动发出 1 次肉眼不可见的 `1×1`（`alpha=1/255`）SurfaceFlinger 合成脉冲（350ms 兜底二次唤醒，截完立刻移除），彻底消除小米/澎湃 OS LTPO 1Hz 静止页等帧超时；
+  - `EdgeHandleView` 隐形触控热区放宽至 `28dp × 64dp`（视觉宽度仍为 `12dp × 52dp`）、微滑防误判容差提升至 `14dp`，边缘轻点更跟手。
+- **朗读时防暗屏/防锁屏 + 极轻触感反馈 + Edge-TTS 并发预热**：
+  - 识别与朗读期间自动开启悬浮窗 `FLAG_KEEP_SCREEN_ON` 保持屏幕常亮不暗屏不锁屏，暂停、切回手动框选或退出后立即释放省电（零额外权限）；
+  - 耳片点击、高亮句暂停/继续、上滑退出与齿轮切换接入系统原生 `CLOCK_TICK` 轻震动反馈；
+  - OCR 启动瞬间并发预热 Edge-TTS HTTPS 连接池，缩短联网首句起播等待。
+
 ## [Android 0.3.5-paddle] - 2026-12-05
 
 ### Added & Improved

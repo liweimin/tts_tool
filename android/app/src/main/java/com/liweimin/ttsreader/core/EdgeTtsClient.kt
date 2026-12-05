@@ -59,6 +59,18 @@ object EdgeTtsClient {
             .build()
     }
 
+    /** 在截屏跑 OCR 期间并行预热 Edge-TTS 域名 DNS/TLS 连接，缩短首句合成等待时间。 */
+    suspend fun prewarmConnection() = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("https://api.msedgeservices.com/")
+                .head()
+                .build()
+            okHttpClient.newCall(req).execute().use { }
+        } catch (_: Exception) {
+        }
+    }
+
     data class SynthesisResult(
         val mp3Bytes: ByteArray,
         val wordBoundaries: List<WordTiming> = emptyList(),

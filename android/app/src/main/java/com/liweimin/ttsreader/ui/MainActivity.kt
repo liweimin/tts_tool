@@ -511,12 +511,12 @@ private fun HomeOrbTab(
                     color = MaterialTheme.colorScheme.primary,
                 )
                 Text(
-                    text = "• 待机（雾灰蓝微显，默认左侧偏下）：轻点贴边小耳片自动截取中间 80% 屏幕极速开读，右上角可随时切回手动「框选」",
+                    text = "• 待机（默认左侧偏下）：轻点贴边小耳片自动截取中间 80% 屏幕纯净朗读，全程零按钮干扰",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    text = "• 朗读中：点高亮句暂停/继续，点其他句跳读连播；屏幕内轻往上滑、侧滑返回或点耳片立刻停止留在原软件",
+                    text = "• 朗读中：点亮句暂停（顶部浮现小齿轮可切 0.9x/1.2x/1.5x 语速或手动框选），点他句跳读，轻往上滑即停",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -668,7 +668,7 @@ private fun SettingsTab(
         SettingsSectionCard(title = "偏好设置") {
             SwitchSettingRow(
                 title = "朗读时静止画面并高亮跟读",
-                subtitle = "自动截屏并按短句高亮，点高亮句暂停/继续，点其他句跳读连播，右上角可手动框选",
+                subtitle = "自动截屏纯净高亮跟读，点亮句暂停后可通过顶部小齿轮切换语速或手动框选",
                 checked = settings.enableReadHighlight,
                 onCheckedChange = { v -> scope.launch { settingsRepository.updateReadHighlight(v) } },
             )

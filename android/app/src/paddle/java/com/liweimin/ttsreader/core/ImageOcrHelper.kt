@@ -34,8 +34,9 @@ object ImageOcrHelper {
     private const val DET_MAX_SIDE = 736f
     private const val STAGED_LINE_THRESHOLD = 6
     private const val STAGE1_MIN_LINES = 3
-    private const val STAGE1_MAX_LINES = 6
-    private const val STAGE1_TARGET_CHARS = 45
+    private const val STAGE1_MAX_LINES_CJK = 6
+    private const val STAGE1_MAX_LINES_EN = 8
+    private const val STAGE1_TARGET_UNITS = 42f
 
     private val lock = Mutex()
     private var models: Models? = null
@@ -127,9 +128,11 @@ object ImageOcrHelper {
                 return@withLock null
             }
 
-            // 大屏 / 全屏（>6 行）：两段式流水线抢跑
+            // 大屏 / 全屏（>6 行）：两段式流水线抢跑（按阅读当量计：汉字 1.0，英文字母 0.35，英文自动攒够 1~2 整句避免截断半句）
             val stage1Lines = mutableListOf<OcrTextFormatter.Line>()
-            var stage1Chars = 0
+            var stage1Units = 0f
+            var stage1AsciiLetters = 0
+            var stage1CjkChars = 0
             var splitIndex = regions.size
 
             for (i in regions.indices) {
@@ -137,14 +140,28 @@ object ImageOcrHelper {
                 val recognized = recognizeSingleRegion(engine, bitmap, regions[i], offsetX, offsetY)
                 if (recognized != null) {
                     stage1Lines.add(recognized)
-                    stage1Chars += recognized.text.length
+                    for (ch in recognized.text) {
+                        when {
+                            ch in '\u4e00'..'\u9fff' -> {
+                                stage1Units += 1.0f
+                                stage1CjkChars++
+                            }
+                            ch in 'a'..'z' || ch in 'A'..'Z' -> {
+                                stage1Units += 0.35f
+                                stage1AsciiLetters++
+                            }
+                            ch.isWhitespace() -> stage1Units += 0.12f
+                            else -> stage1Units += 0.45f
+                        }
+                    }
                 }
                 val consumedCount = i + 1
                 val remainingCount = regions.size - consumedCount
+                val maxLinesForStage1 = if (stage1AsciiLetters > stage1CjkChars * 3) STAGE1_MAX_LINES_EN else STAGE1_MAX_LINES_CJK
                 if (remainingCount > 0 && consumedCount >= STAGE1_MIN_LINES && stage1Lines.isNotEmpty()) {
-                    val reachedMax = consumedCount >= STAGE1_MAX_LINES
-                    val hasEnoughChars = stage1Chars >= STAGE1_TARGET_CHARS
-                    val naturalBoundary = hasEnoughChars && isNaturalStageBreak(
+                    val reachedMax = consumedCount >= maxLinesForStage1
+                    val hasEnoughUnits = stage1Units >= STAGE1_TARGET_UNITS
+                    val naturalBoundary = hasEnoughUnits && isNaturalStageBreak(
                         currentLine = stage1Lines.last(),
                         nextRegion = regions[consumedCount],
                     )

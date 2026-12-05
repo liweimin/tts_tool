@@ -3,6 +3,7 @@ package com.liweimin.ttsreader.service
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -14,7 +15,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.provider.Settings
 import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import com.liweimin.ttsreader.core.AppLogger
 
@@ -35,6 +39,7 @@ class MediaProjectionScreenCapturer(
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var pulseView: View? = null
 
     private var width = 0
     private var height = 0
@@ -45,6 +50,9 @@ class MediaProjectionScreenCapturer(
 
     @Volatile
     private var capturing = false
+
+    @Volatile
+    private var pendingCallback: ((Bitmap?) -> Unit)? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -109,6 +117,7 @@ class MediaProjectionScreenCapturer(
             return
         }
         capturing = true
+        pendingCallback = onComplete
 
         captureHandler.post {
             val vd = virtualDisplay
@@ -145,8 +154,33 @@ class MediaProjectionScreenCapturer(
             drainOldImages(reader)
 
             var handled = false
+            val retryPulseRunnable = Runnable {
+                if (handled || released) return@Runnable
+                val latest = try {
+                    reader.acquireLatestImage()
+                } catch (_: Exception) {
+                    null
+                }
+                if (latest != null) {
+                    handled = true
+                    val bmp = imageToBitmapAndClose(latest)
+                    detachSurface(vd, reader)
+                    if (bmp != null) {
+                        AppLogger.i(TAG, "Captured frame via MediaProjection (retry check): ${bmp.width}x${bmp.height}")
+                    }
+                    finishCapture(bmp, onComplete)
+                    return@Runnable
+                }
+                // 静止屏幕 / LTPO 1Hz 兜底二次唤醒：触发一次 resize + 像素位微调，强制 SurfaceFlinger 立刻合成提交一帧
+                try {
+                    vd.resize(width, height, densityDpi)
+                } catch (_: Exception) {
+                }
+                triggerSurfaceFlingerPulse(togglePixel = true)
+            }
             val timeoutRunnable = Runnable {
                 if (handled) return@Runnable
+                captureHandler.removeCallbacks(retryPulseRunnable)
                 val fallbackImage = try {
                     reader.acquireLatestImage()
                 } catch (_: Exception) {
@@ -177,6 +211,7 @@ class MediaProjectionScreenCapturer(
                 } ?: return@setOnImageAvailableListener
 
                 handled = true
+                captureHandler.removeCallbacks(retryPulseRunnable)
                 captureHandler.removeCallbacks(timeoutRunnable)
                 val bitmap = imageToBitmapAndClose(image)
                 detachSurface(vd, r)
@@ -186,13 +221,17 @@ class MediaProjectionScreenCapturer(
                 finishCapture(bitmap, onComplete)
             }, captureHandler)
 
-            captureHandler.postDelayed(timeoutRunnable, 1200L)
+            captureHandler.postDelayed(retryPulseRunnable, 350L)
+            captureHandler.postDelayed(timeoutRunnable, 1500L)
 
             try {
-                // 瞬间接通 Surface 接收最新一帧
+                // 瞬间接通 Surface 接收最新一帧，并主动发起 1x1 极微透明合成脉冲，
+                // 彻底避免静止阅读页 / LTPO 低刷新率屏幕下 SurfaceFlinger 不出帧导致超时。
                 vd.surface = reader.surface
+                triggerSurfaceFlingerPulse(togglePixel = false)
             } catch (e: Exception) {
                 handled = true
+                captureHandler.removeCallbacks(retryPulseRunnable)
                 captureHandler.removeCallbacks(timeoutRunnable)
                 reader.setOnImageAvailableListener(null, null)
                 AppLogger.e(TAG, "Failed attaching ImageReader surface to VirtualDisplay", e)
@@ -261,7 +300,86 @@ class MediaProjectionScreenCapturer(
 
     private fun finishCapture(bitmap: Bitmap?, onComplete: (Bitmap?) -> Unit) {
         capturing = false
-        mainHandler.post { onComplete(bitmap) }
+        val cb = if (pendingCallback === onComplete) {
+            pendingCallback = null
+            onComplete
+        } else {
+            null
+        }
+        mainHandler.post {
+            removeSurfaceFlingerPulseOnMain()
+            if (cb != null) {
+                cb(bitmap)
+            } else if (bitmap != null && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    /**
+     * 在屏幕左上角瞬时挂一个 1x1 极微不可见像素层（alpha=1/255，肉眼完全不可见），
+     * 强制 SurfaceFlinger 在静止画面 / LTPO 1Hz 省电态下立刻完成一次真实合成提交，
+     * 截到帧后立即移除，彻底消除静止阅读页点击耳片后 VirtualDisplay 等帧超时的问题。
+     */
+    private fun triggerSurfaceFlingerPulse(togglePixel: Boolean) {
+        mainHandler.post {
+            if (released || !capturing) {
+                removeSurfaceFlingerPulseOnMain()
+                return@post
+            }
+            if (!Settings.canDrawOverlays(context)) return@post
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+            try {
+                val existing = pulseView
+                if (existing == null) {
+                    val v = View(context).apply {
+                        setBackgroundColor(Color.argb(1, 0, 0, 0))
+                    }
+                    val lp = WindowManager.LayoutParams(
+                        1,
+                        1,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                        PixelFormat.TRANSLUCENT,
+                    ).apply {
+                        gravity = Gravity.TOP or Gravity.START
+                        x = 0
+                        y = 0
+                    }
+                    wm.addView(v, lp)
+                    pulseView = v
+                } else {
+                    existing.setBackgroundColor(
+                        if (togglePixel) Color.argb(2, 1, 1, 1) else Color.argb(1, 0, 0, 0),
+                    )
+                    existing.invalidate()
+                    val lp = existing.layoutParams as? WindowManager.LayoutParams
+                    if (lp != null) {
+                        lp.x = if (togglePixel) 1 else 0
+                        wm.updateViewLayout(existing, lp)
+                    }
+                }
+            } catch (e: Exception) {
+                AppLogger.w(TAG, "SurfaceFlinger pulse skipped: ${e.message}")
+            }
+        }
+    }
+
+    private fun removeSurfaceFlingerPulseOnMain() {
+        val v = pulseView ?: return
+        pulseView = null
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
+        try {
+            wm.removeViewImmediate(v)
+        } catch (_: Exception) {
+            try {
+                wm.removeView(v)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun readRealDisplayMetrics(): Triple<Int, Int, Int> {
@@ -282,6 +400,12 @@ class MediaProjectionScreenCapturer(
         if (released) return
         released = true
         capturing = false
+        val orphanedCallback = pendingCallback
+        pendingCallback = null
+        mainHandler.post {
+            removeSurfaceFlingerPulseOnMain()
+            orphanedCallback?.invoke(null)
+        }
 
         val vd = virtualDisplay
         virtualDisplay = null
