@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [Android 0.3.7-paddle] - 2026-12-06
+
+### Added & Improved
+- **统一版面几何 + 字重 + 轻语义自然段重组引擎（借鉴 `Umi-OCR` 段落解析架构并针对手机阅读强化）**：
+  - [OcrTextFormatter.kt](android/app/src/main/java/com/liweimin/ttsreader/core/OcrTextFormatter.kt) 重构为统一多信号综合打分模型：采用**同字号行中心步进（Line Pitch，±22% 字高内独立统计，免疫短尾行框高抖动与顶部小字弹窗干扰）**、**按列/聊天气泡局部右边界的「物理放不下定律」**、**原图文字墨水密度（字重加粗识别）**、居中标题信号及轻语义连续性特征，同时根治「跨行句/短尾词（如“看起来”）被劈断」与「同字号加粗二级小标题与正文首句粘连」；
+  - [ImageOcrHelper.kt](android/app/src/paddle/java/com/liweimin/ttsreader/core/ImageOcrHelper.kt) 改用真实墨水水平边界 `inkHorizontalBounds` 消除 unclip 边距偏差，并在单行裁剪图上零依赖计算轻量字重密度（单行 `< 0.3ms`，兼容深浅色模式）；两段式抢跑在达到软行数上限时若正处于跨行句中间，自动顺延 1~2 行至句末/段末落刀，杜绝句中断气；
+  - [ReadHighlightAligner.kt](android/app/src/main/java/com/liweimin/ttsreader/core/ReadHighlightAligner.kt) 尊重真实标点，将无标点强切上限放宽至 38 中文字 / 86 英文字符，且超长句兜底切分绝不留下 `< 6` 字孤儿尾巴。
+- **1:1 坐标掩码不朗读噪声清洗（借鉴 Legado / NVDA / edge-tts 规范化实践）**：
+  - 截屏 OCR 链路自动剥离行内与整行裸网址（`https://` / `http://` / `www.`）、Markdown 符号（`###` / `>` / `**` / `__` / `~~` / `` ` ``）、纯分隔线与表格框线（`---` / `===` / `|---|---|`）、以及 Emoji / 箭头 / 制表框线 / 无序圆点等装饰图标（保留无序列表另起一行分段结构及 `1.`/`2、`/`①` 序号，严格保护 `v0.3.7` / `3.14` / `1.5x` / `100%` / `25℃` / `¥9.9` 等正常正文符号），同时 100% 保持剩余字符屏幕高亮坐标 1:1 对齐。
+- **多场景对比评测与验证**：新增 8 大类 25 项综合排版与过滤测试套件（`OcrLayoutComparisonTest`），评测通过率由 `v0.3.6` 的 `11/25 (44%)` 提升至 `v0.3.7` 的 `25/25 (100%)`；APK 体积仅 `46.32 MiB`（零新增模型与依赖）。
+
 ## [Android 0.3.6-paddle] - 2026-12-05
 
 ### Added & Improved

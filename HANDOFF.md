@@ -54,10 +54,10 @@
 
 ---
 
-# 二、Android 客户端交接说明（v0.3.6-paddle）
+# 二、Android 客户端交接说明（v0.3.7-paddle）
 
 ## 1. 当前版本与定位
-- 版本：**AI朗读 Paddle `0.3.6-paddle`**（`versionCode = 12`，应用 ID `com.liweimin.ttsreader.paddle`，纯 ARM64 Release 包约 `46.3 MiB`）。
+- 版本：**AI朗读 Paddle `0.3.7-paddle`**（`versionCode = 13`，应用 ID `com.liweimin.ttsreader.paddle`，纯 ARM64 Release 包约 `46.32 MiB`）。
 - 产品定位：**极简单功能**——「贴边小耳片（默认左侧 56% 高度）轻点自动截取中间 80% 屏幕 → PP-OCRv5 两段式极速离线识字 + 段落级中英精准翻译 + 52 字短首片抢跑 + 后半屏并行预合成 → 零干扰 1:1 静止画面短句高亮跟读（朗读时零顶部文字按钮且防暗屏/防锁屏；点亮句暂停浮现顶部小齿轮展开 `0.9x/1.2x/1.5x` 与 `框选`；点他句跳读连播；轻往上滑、侧滑返回或点耳片停止）」，支持与音乐软件同时混音播放，以及锁屏后保留耳片、主动点击原地 1 秒续期。
 - 已移除所有不稳定或冗余入口：无障碍服务、划词菜单、剪贴板朗读、系统分享接收、下拉磁贴、首页历史记录、旧版 ML Kit 识别源码；用户亦明确不需要选框内长按复制。
 
@@ -68,7 +68,7 @@
 - `service/FloatingTriggerService.kt`：`mediaProjection|specialUse` 双类型前台服务；会话断开时降级为 `SPECIAL_USE` 保活耳片不被 60 秒回收；开启耳片 1s 后触发 `ImageOcrHelper.prewarm()` 后台预热模型；监听 `ACTION_SCREEN_OFF` 息屏自动退出静止浮层并回收位图；轻点耳片（默认左侧 56% 高度）自动截取中间 80% 阅读区（上下各留白 10%、左右 1.5%）直读，并托管右上角「框选」原地切换与耳片置顶逻辑。
 - `service/RegionOverlayController.kt` & `ui/RegionSelectionLayout.kt`：全屏静止跟读浮层与自由框选遮罩（移除 `FLAG_FULLSCREEN`，API 30+ 设 `fitInsetsTypes = 0` + `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS`，1:1 像素锁死消除抖动）；朗读与准备期自动开启 `FLAG_KEEP_SCREEN_ON` 防暗屏锁屏，暂停或退出后立刻释放；朗读态零文字零按钮干扰，暂停态顶部居中显示 `40dp` 矢量圆齿轮图标，点开展开 `0.9x | 1.2x | 1.5x | 框选` 极简胶囊，支持**屏幕任意处轻往上滑（留在原软件方便翻页）**/置顶耳片/侧滑返回退出与 `CLOCK_TICK` 轻震动反馈。
 - `core/ReadHighlightModels.kt` & `core/ReadHighlightAligner.kt`：纯 Kotlin 短句切分、CTC 逐字符坐标对齐、可点读短句模型（`InteractiveClause`）、Edge-TTS `WordBoundary` 毫秒级 `startMs/endMs` 精确对齐、无边界权重估算兜底与英译中逐句坐标映射。
-- `paddle/java/.../ImageOcrHelper.kt` & `PaddleOcrPostProcessor.kt` & `core/OcrTextFormatter.kt`：ONNX Runtime（2 线程大核友好配置、`det=736`、`rec` 紧贴 32px 对齐）运行 `PP-OCRv5_mobile`，支持 `recognizeBitmapStaged` 两段式流水线抢跑、几何+文本双层 AI 上角标过滤、大标题字高跳变分段与基于满行右边界/基准行距的跨行同句精准判定。
+- `paddle/java/.../ImageOcrHelper.kt` & `PaddleOcrPostProcessor.kt` & `core/OcrTextFormatter.kt`：ONNX Runtime（2 线程大核友好配置、`det=736`、`rec` 紧贴 32px 对齐）运行 `PP-OCRv5_mobile`，输出真实 `inkHorizontalBounds` 与 `< 0.3ms` 原图字重密度（`inkDensity`）；`OcrTextFormatter` 借鉴 `Umi-OCR` 段落解析骨架，融合**同字号行中心步进（Line Pitch）**、**列/气泡局部右边界物理放不下定律**、**加粗字重/字号**与**轻语义特征**统一综合判定自然段与标题，并在 1:1 字符坐标掩码下剥离裸网址、Markdown 符号、纯分隔线、Emoji/装饰图标与 AI 上角标；两段式流水线自动顺延至句末/段末安全切分。
 - `service/TtsPlaybackService.kt` & `core/TextChunker.kt` & `core/AudioPlaybackManager.kt` & `core/EdgeTtsClient.kt` & `core/TextTranslator.kt`：52 字超短首片抢跑 + 动态追加分片播放器（第 2 段 OCR 到达后立即顺序后台预合成后半屏全部分片进内存缓存，0ms 无缝衔接与秒切跳读）+ 「点亮句暂停/继续 + 点他句跳读连播」+ 5 分钟暂停自动清理 + `ConnectivityManager` 无网 0ms 秒切离线 TTS + `AudioFocusMode.MIX` 混音与独立音量 + 中英智能翻译。
 - `ui/MainActivity.kt` & `ui/XiaomiPermissionHelper.kt`：3 标签极简界面（`朗读台` / `设置` / `日志`），授权 `MediaProjection` 后自动 `moveTaskToBack(true)` 返回桌面。
 
@@ -92,17 +92,18 @@
 
 ## 5. 最近真机与模拟器验证记录
 - **REDMI Turbo 5（HyperOS）真机**：连续 `MediaProjection` 截屏零弹窗、OCR 首段 `~0.35s`（`det 110~138ms + stage1 rec 220~320ms`）、全屏 300 字 `~1.7s`；`v0.3.6-paddle` 已真机覆盖安装验证通过（解决了静止/LTPO 屏截屏超时、防锁屏/防暗屏、零干扰界面与暂停小齿轮、英译中首句漏翻等问题）。
-- **Android 15（API 35）模拟器端到端验收（`v0.3.6-paddle`）**：
-  - 20 项 JVM 单元测试（含中英混排/短英文标题/缩写段落独立判定、大标题与短标题分离、AI 上角标剥离、小数点/缩写保护、句尾 `endMs`）100% 通过；
-  - 实测静止屏 1×1 SurfaceFlinger 合成脉冲 `263ms` 秒截帧零超时；`dumpsys window` 实测 `FLAG_KEEP_SCREEN_ON` 在朗读期 `True`、暂停与退出后立刻 `False`；
-  - 实测纯净朗读态零顶部文字与按钮 → 点亮句暂停浮现矢量圆齿轮 → 点开展开 `0.9x | 1.2x | 1.5x | 框选` → 点 `1.5x` 立即清旧缓存按新语速续读并高亮 `1.5x` → 点 `框选` 原地切回手动拖框 → 屏幕中段轻往上滑退出留在原软件；
-  - 实测 Chrome 英文欢迎页（含短标题 `Welcome to Chrome`）全部 8 行一次性 `Google Translate(en->zh-CN) success (214 -> 87 chars)` 无缝译中朗读。
+- **Android 15（API 35）模拟器端到端验收（`v0.3.7-paddle`）**：
+  - 45 项自动化用例（20 项核心单测 + 8 大类 25 项排版/过滤 A/B 对比测试：`v0.3.6` 通过 `11/25 (44%)` → `v0.3.7` 通过 `25/25 (100%)`）全绿通过；
+  - 在 Chrome 渲染的多场景中文测试页上同屏实拍对比 `v0.3.6` vs `v0.3.7`：实测跨 3 行含 2 字尾行整句合为 1 个高亮块不断气、同字号加粗二级小标题与正文首句彻底分离、裸网址 `https://...` 与 `----` 分隔线完全跳过、右侧窄聊天气泡跨行连读，且顶部出现 Chrome 小字弹窗时大字正文步进不受污染；
+  - 延续验证静止屏 1×1 SurfaceFlinger 脉冲秒截帧、朗读期 `FLAG_KEEP_SCREEN_ON` 防锁屏、暂停矢量小齿轮展开 `0.9x | 1.2x | 1.5x | 框选` 及英文页双阶段翻译。
 
 ## 6. 后续演进建议与候选优化清单（已合并去重，待真机使用后按需挑做）
 
 > 设计约束：所有优化均需延续「极简、零干扰、轻快省电、不堆砌常驻按钮」原则，按真机日常体验反馈逐步叠加，切勿盲目一次全上。
 
-### 已在 `v0.3.4` ~ `v0.3.6-paddle` 落地（已毕业）
+### 已在 `v0.3.4` ~ `v0.3.7-paddle` 落地（已毕业）
+- ~~统一版面几何 + 字重 + 轻语义自然段重组引擎（同字号行中心步进、列/气泡局部右边界物理放不下定律、原图加粗字重识别、两段式句末顺延、高亮防孤儿尾巴）~~
+- ~~1:1 坐标掩码不朗读噪声清洗（自动跳过裸网址链接、Markdown 符号、纯分隔线/表格框线、Emoji 与装饰图标、AI 引用上角标，同时保护正常数字/温度/货币符号）~~
 - ~~1:1 物理像素锁死 + 自动 80% 截屏直读 + 默认左侧偏下耳片（升级自动迁移）+ 静止/LTPO 屏 `1×1` SurfaceFlinger 脉冲秒截帧 + `28dp×64dp` 隐形热区~~
 - ~~零干扰纯净朗读态 + 朗读防暗屏/防锁屏（`FLAG_KEEP_SCREEN_ON`，暂停/退出即释放）+ 暂停态顶部极简矢量小齿轮展开 `0.9x | 1.2x | 1.5x | 框选`~~
 - ~~「点亮句暂停/继续 + 点他句跳读连播 + 屏幕内轻往上滑停止留在原软件」+ 原生 `CLOCK_TICK` 轻震动反馈~~

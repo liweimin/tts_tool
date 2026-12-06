@@ -35,7 +35,9 @@ object ImageOcrHelper {
     private const val STAGED_LINE_THRESHOLD = 6
     private const val STAGE1_MIN_LINES = 3
     private const val STAGE1_MAX_LINES_CJK = 6
+    private const val STAGE1_HARD_CAP_CJK = 8
     private const val STAGE1_MAX_LINES_EN = 8
+    private const val STAGE1_HARD_CAP_EN = 10
     private const val STAGE1_TARGET_UNITS = 42f
 
     private val lock = Mutex()
@@ -105,12 +107,12 @@ object ImageOcrHelper {
                 return@withLock null
             }
 
-            // 预构造全屏行几何参考（供阶段1/阶段2格式化准确判断整屏右边界、标准行高与段距）
+            // 预构造全屏行几何参考（使用真实墨水水平边界 inkHorizontalBounds，避免 unclip 边距拉偏列对齐）
             val allRegionGeomLines = regions.map { reg ->
                 OcrTextFormatter.Line(
                     text = "placeholder",
                     verticalBounds = reg.lineBounds,
-                    horizontalBounds = reg.crop.left until reg.crop.right,
+                    horizontalBounds = reg.inkHorizontalBounds,
                 )
             }
 
@@ -157,15 +159,22 @@ object ImageOcrHelper {
                 }
                 val consumedCount = i + 1
                 val remainingCount = regions.size - consumedCount
-                val maxLinesForStage1 = if (stage1AsciiLetters > stage1CjkChars * 3) STAGE1_MAX_LINES_EN else STAGE1_MAX_LINES_CJK
+                val isEnglishHeavy = stage1AsciiLetters > stage1CjkChars * 3
+                val softMaxLines = if (isEnglishHeavy) STAGE1_MAX_LINES_EN else STAGE1_MAX_LINES_CJK
+                val hardCapLines = if (isEnglishHeavy) STAGE1_HARD_CAP_EN else STAGE1_HARD_CAP_CJK
                 if (remainingCount > 0 && consumedCount >= STAGE1_MIN_LINES && stage1Lines.isNotEmpty()) {
-                    val reachedMax = consumedCount >= maxLinesForStage1
                     val hasEnoughUnits = stage1Units >= STAGE1_TARGET_UNITS
-                    val naturalBoundary = hasEnoughUnits && isNaturalStageBreak(
+                    val safeBoundary = OcrTextFormatter.isSafeStageBreak(
                         currentLine = stage1Lines.last(),
-                        nextRegion = regions[consumedCount],
+                        nextGeomLine = allRegionGeomLines[consumedCount],
+                        referenceLines = allRegionGeomLines,
                     )
-                    if (reachedMax || naturalBoundary) {
+                    // 优先在句末或版面段落边界落刀；到达软上限时若正处于跨行句中间，
+                    // 允许顺延多认 1~2 行收尾直到碰见句末/段末（硬上限兜底），绝不劈断一句正在读的话。
+                    val shouldCut = (hasEnoughUnits && safeBoundary) ||
+                        (consumedCount >= softMaxLines && safeBoundary) ||
+                        consumedCount >= hardCapLines
+                    if (shouldCut) {
                         splitIndex = consumedCount
                         break
                     }
@@ -222,21 +231,6 @@ object ImageOcrHelper {
         }
     }
 
-    private fun isNaturalStageBreak(
-        currentLine: OcrTextFormatter.Line,
-        nextRegion: PaddleOcrPostProcessor.Region,
-    ): Boolean {
-        if (OcrTextFormatter.endsWithRealSentencePunct(currentLine.text)) return true
-        val prevY = currentLine.verticalBounds ?: return false
-        val nextY = nextRegion.lineBounds
-        val prevH = (prevY.last - prevY.first).coerceAtLeast(1)
-        val nextH = (nextY.last - nextY.first).coerceAtLeast(1)
-        val ratio = maxOf(prevH, nextH).toFloat() / minOf(prevH, nextH).toFloat()
-        if (ratio >= 1.22f) return true
-        val gap = nextY.first - prevY.last
-        return gap >= maxOf(prevH, nextH) * 2
-    }
-
     private suspend fun recognizeRegionSlice(
         engine: Models,
         bitmap: Bitmap,
@@ -274,11 +268,13 @@ object ImageOcrHelper {
                     offsetX = offsetX,
                     offsetY = offsetY,
                 )
+                val inkDensity = computeLineInkDensity(crop)
                 OcrTextFormatter.Line(
                     text = lineRec.decoded.text,
                     verticalBounds = region.lineBounds,
-                    horizontalBounds = box.left until box.right,
+                    horizontalBounds = region.inkHorizontalBounds,
                     charBoxes = charBoxes,
+                    inkDensity = inkDensity,
                 )
             } else {
                 null
@@ -286,6 +282,75 @@ object ImageOcrHelper {
         } finally {
             if (crop !== bitmap) crop.recycle()
         }
+    }
+
+    /**
+     * 轻量计算单行裁剪图的文字墨水密度（< 0.3ms，自动兼容浅色与深色模式）：
+     * 对比边框背景亮度与字符墨水区域的前景像素占比，用于识别同字号加粗小标题。
+     */
+    private fun computeLineInkDensity(crop: Bitmap): Float? {
+        val w = crop.width
+        val h = crop.height
+        if (w < 8 || h < 6) return null
+        val stepX = (w / 180).coerceAtLeast(1)
+        val stepY = (h / 24).coerceAtLeast(1)
+        val pixels = IntArray(w * h)
+        crop.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        // 采样上下边缘估计背景亮度（同时兼容白底黑字与暗黑模式黑底白字）
+        var bgSum = 0L
+        var bgCount = 0
+        val topRow = 0
+        val bottomRow = h - 1
+        var x = 0
+        while (x < w) {
+            bgSum += pixelLuma(pixels[topRow * w + x])
+            bgSum += pixelLuma(pixels[bottomRow * w + x])
+            bgCount += 2
+            x += stepX
+        }
+        if (bgCount == 0) return null
+        val bgLuma = (bgSum / bgCount).toInt()
+
+        var activeCols = 0
+        var inkSamples = 0
+        var rowSamplesPerCol = 0
+        var yCheck = 0
+        while (yCheck < h) {
+            rowSamplesPerCol++
+            yCheck += stepY
+        }
+        if (rowSamplesPerCol == 0) return null
+
+        x = 0
+        while (x < w) {
+            var colHasInk = false
+            var colInkCount = 0
+            var y = 0
+            while (y < h) {
+                val luma = pixelLuma(pixels[y * w + x])
+                val diff = kotlin.math.abs(luma - bgLuma)
+                if (diff >= 42) {
+                    colHasInk = true
+                    colInkCount++
+                }
+                y += stepY
+            }
+            if (colHasInk) {
+                activeCols++
+                inkSamples += colInkCount
+            }
+            x += stepX
+        }
+        if (activeCols < 4) return null
+        return inkSamples.toFloat() / (activeCols * rowSamplesPerCol).toFloat()
+    }
+
+    private fun pixelLuma(argb: Int): Int {
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        return (r * 77 + g * 150 + b * 29) ushr 8
     }
 
     private suspend fun recognize(context: Context, bitmap: Bitmap, joinWrappedLines: Boolean): String =

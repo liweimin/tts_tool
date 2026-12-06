@@ -1,4 +1,4 @@
-# AI朗读 Paddle（Android 0.3.6）
+# AI朗读 Paddle（Android 0.3.7）
 
 面向手机场景（特别是小米手机 + 边听音乐边朗读 ChatGPT / Gemini / 微信 / 小红书内容）打造的极简原生安卓客户端。
 
@@ -17,7 +17,7 @@
   - 全程缩贴在屏幕边缘（仅探出 `12dp × 52dp`，零发光、零呼吸动画、绝不弹出挡字），内置系统边缘返回手势豁免（`systemGestureExclusionRects`），并支持按住上下拖动调高度或拖到左侧贴边。
   - **待机态（雾灰蓝微显）**：克制低饱和雾灰蓝 + 极细握把竖线，方便一眼定位；轻点立刻自动截屏极速朗读。
   - **朗读态（自动淡化隐身）**：自动褪为极淡半透明中性雾灰 + 极小淡雾方点，让视线专注屏幕内容；轻点原位立刻关闭回到待机态。
-- **PP-OCRv5_mobile 两段式极速离线识字 + 智能断句**：后台静默预热 + 2 大核线程 + `736` 检测优化 + 52 字超短首片并行抢跑；自动分离大标题与正文、基于满行右边界精准判断跨行同句，并双层过滤 AI 引用上角标。
+- **PP-OCRv5_mobile 两段式极速离线识字 + 统一排版与噪声清洗**：后台静默预热 + 2 大核线程 + `736` 检测优化 + 句末安全两段式抢跑；采用「同字号行中心步进 + 列/气泡局部右边界物理放不下定律 + 原图加粗字重」统一判定跨行连读与标题分离，并在 1:1 高亮坐标下自动过滤网址链接、Markdown 符号、分隔线、Emoji/装饰图标与 AI 引用上角标。
 - **与背景音乐同时播放**：默认混音模式（不抢占音频焦点、不顶掉音乐锁屏卡片），支持**独立朗读音量调节**。
 - **微软超自然语音 + 无网秒切离线 + 免 Key 英译中**：
   - 内置 **Markdown 朗读清洗**（过滤 `#`、`**`、网址，默认跳过大段代码块）；
@@ -34,7 +34,7 @@
 
 ## 构建 Paddle 版
 
-默认应用 ID 为 `com.liweimin.ttsreader.paddle`（`versionCode = 12`，`versionName = 0.3.6-paddle`）。使用 JDK 17、Gradle 8.9 和 Android SDK 35，在 `android/` 下运行。
+默认应用 ID 为 `com.liweimin.ttsreader.paddle`（`versionCode = 13`，`versionName = 0.3.7-paddle`）。使用 JDK 17、Gradle 8.9 和 Android SDK 35，在 `android/` 下运行。
 
 ```text
 gradle testDebugUnitTest assembleRelease -PabiFilter=arm64 --no-daemon

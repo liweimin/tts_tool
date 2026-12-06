@@ -14,7 +14,7 @@ val releaseKeystorePath = System.getenv("TTS_KEYSTORE_PATH")
 val releaseKeystorePassword = System.getenv("TTS_KEYSTORE_PASSWORD")
 val releaseKeyAlias = System.getenv("TTS_KEY_ALIAS")
 val releaseKeyPassword = System.getenv("TTS_KEY_PASSWORD")
-val versionCodeProp = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 12
+val versionCodeProp = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 13
 val paddleAssets = layout.buildDirectory.dir("generated/paddleAssets")
 
 android {
@@ -26,7 +26,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = versionCodeProp
-        versionName = "0.3.6-paddle"
+        versionName = "0.3.7-paddle"
         buildConfigField("boolean", "PADDLE_OCR", "true")
         manifestPlaceholders["ttsAppLabel"] = "@string/app_name_paddle"
 

@@ -440,25 +440,29 @@ object ReadHighlightAligner {
         val len = range.last - range.first + 1
         val sub = text.substring(range.first, range.last + 1)
         val isMostlyLatin = sub.count { it in 'a'..'z' || it in 'A'..'Z' } > len / 2
-        val maxLen = if (isMostlyLatin) 54 else 24
+        // 尊重真实标点：普通跨 2~2.5 行的完整短句（<= 38 中文字 / <= 86 英文字符）绝不在换行处硬劈，
+        // 避免把行尾 1~5 字短尾巴或跨行词（如“看起来”）拆成两块高亮。
+        val maxLen = if (isMostlyLatin) 86 else 38
+        val minTailLen = if (isMostlyLatin) 14 else 6
         if (len <= maxLen) return listOf(range)
 
         val pieces = mutableListOf<IntRange>()
         var cur = range.first
         while (cur <= range.last) {
             val remaining = range.last - cur + 1
-            if (remaining <= maxLen) {
+            if (remaining <= maxLen + minTailLen) {
                 val end = trimTrailingSpaces(text, cur, range.last + 1)
                 if (end > cur) pieces.add(cur until end)
                 break
             }
-            val target = cur + (maxLen * 0.72).toInt().coerceAtLeast(8)
-            val limit = minOf(range.last + 1, cur + maxLen)
+            val minPieceLen = if (isMostlyLatin) 24 else 12
+            val target = cur + (maxLen * 0.70).toInt().coerceAtLeast(minPieceLen)
+            val maxSplitPos = minOf(range.last + 1 - minTailLen, cur + maxLen)
             var splitAt = -1
 
-            // 1. 优先在视觉折行边界切分，长无标点段落逐行高亮非常自然
-            if (lineIndices != null) {
-                for (pos in target until limit) {
+            // 1. 优先在视觉折行边界切分，但严禁切出不足 minTailLen 的孤儿尾巴
+            if (lineIndices != null && target < maxSplitPos) {
+                for (pos in target until maxSplitPos) {
                     val prevLine = lineIndices.getOrElse(pos - 1) { -1 }
                     val curLine = lineIndices.getOrElse(pos) { -1 }
                     if (prevLine >= 0 && curLine >= 0 && curLine != prevLine) {
@@ -468,8 +472,8 @@ object ReadHighlightAligner {
                 }
             }
             // 2. 其次找空格（避免切断英文单词）
-            if (splitAt < 0) {
-                for (pos in limit - 1 downTo target) {
+            if (splitAt < 0 && target < maxSplitPos) {
+                for (pos in maxSplitPos - 1 downTo target) {
                     if (text[pos].isWhitespace()) {
                         splitAt = pos + 1
                         break
@@ -477,7 +481,12 @@ object ReadHighlightAligner {
                 }
             }
             if (splitAt < 0) {
-                splitAt = target
+                // 3. 均衡拆分：若剩余不到 2 段，尽量对半切，避免前长后短
+                splitAt = if (remaining <= maxLen * 2) {
+                    cur + remaining / 2
+                } else {
+                    target.coerceAtMost(maxSplitPos)
+                }
             }
 
             val pieceEnd = trimTrailingSpaces(text, cur, splitAt)
