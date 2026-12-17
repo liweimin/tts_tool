@@ -89,6 +89,7 @@ class AppConfig:
     enable_auto_translation: bool = True
     tts_engine: str = "edge"
     edge_voice: str = "zh-CN-XiaoxiaoNeural"
+    ocr_engine: str = "paddle"
     autostart: bool = True
 
 
@@ -176,3 +177,6 @@ def validate_config(config: AppConfig) -> None:
 
     if config.tts_engine not in ("edge", "sapi5"):
         raise ValueError(f"Invalid tts_engine '{config.tts_engine}'. Must be 'edge' or 'sapi5'.")
+
+    if config.ocr_engine not in ("paddle", "windows"):
+        raise ValueError(f"Invalid ocr_engine '{config.ocr_engine}'. Must be 'paddle' or 'windows'.")

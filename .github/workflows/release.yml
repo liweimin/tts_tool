@@ -26,7 +26,18 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pyinstaller uiautomation
+          pip install --only-binary=:all: pyinstaller uiautomation
+
+      - name: Prepare PP-OCRv5 Models
+        shell: pwsh
+        run: |
+          python scripts\prepare_paddle_models.py
+
+      - name: Run Unit Tests
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "src"
+          python -m unittest discover -s tests -v
 
       - name: Download UPX
         shell: pwsh
@@ -42,18 +53,37 @@ jobs:
         run: |
           pyinstaller --clean --noconfirm --upx-dir=. tts-reader-uia.spec
 
+      - name: Verify Frozen EXE PP-OCRv5
+        shell: pwsh
+        run: |
+          python -c "from PIL import Image, ImageDraw; img = Image.new('RGB', (420, 90), (255, 255, 255)); d = ImageDraw.Draw(img); d.text((20, 30), '1. Hello AI 2026 OCR Check', fill=(0, 0, 0)); img.save('ci_ocr_test.png')"
+          $p = Start-Process -FilePath 'dist\tts-reader-uia.exe' -ArgumentList '--ocr-file', 'ci_ocr_test.png', '--ocr-engine', 'paddle', '--ocr-out', 'ci_ocr_out.json' -Wait -PassThru
+          if (Test-Path 'ci_ocr_out.json') { Get-Content 'ci_ocr_out.json' -Encoding UTF8 }
+          if ($p.ExitCode -ne 0) { throw "Frozen EXE PP-OCRv5 check failed with exit code $($p.ExitCode)" }
+          Remove-Item 'ci_ocr_test.png', 'ci_ocr_out.json' -ErrorAction SilentlyContinue
+
       - name: Generate SHA256
         shell: pwsh
         run: |
           $hash = (Get-FileHash dist\tts-reader-uia.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  tts-reader-uia.exe" | Out-File dist\SHA256SUMS.txt -Encoding ascii
 
+      - name: Upload Windows EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tts-reader-windows-exe
+          path: |
+            dist/tts-reader-uia.exe
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
       - name: Prepare Release Notes
+        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
           $version = $tag.TrimStart("v")
-          $lines = Get-Content CHANGELOG.md
+          $lines = Get-Content CHANGELOG.md -Encoding UTF8
           $start = $null
           $versionPattern = [regex]::Escape("## [$version]")
           for ($i = 0; $i -lt $lines.Length; $i++) {
@@ -82,6 +112,7 @@ jobs:
           $picked | Out-File dist\release_notes.md -Encoding utf8 -Append
 
       - name: Publish Release Assets
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           body_path: dist/release_notes.md

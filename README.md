@@ -55,21 +55,22 @@ gradle testDebugUnitTest assembleRelease -PabiFilter=arm64 --no-daemon
 
 ---
 
-## Windows 桌面版（`v0.6.4`）
+## Windows 桌面版（`v0.7.0`）
 
-Win10 / Win11 轻量常驻托盘工具，支持全局热键极速朗读。
+Win10 / Win11 轻量常驻托盘工具，单文件离线部署（约 `65 MB`），支持全局热键极速朗读。
 
 ### 核心能力
-- **划词朗读（`Alt+Q`）**：任意应用选中文本即刻朗读，优先 UI Automation 取词并自动剪贴板兜底；再次触发立刻打断旧朗读。
-- **内存级截图 OCR 朗读（`Alt+R`）**：自绘极速全屏框选蒙层 + Windows 原生 OCR，全程不占系统剪贴板。
+- **离线高精度截屏识字 + 流式秒开口（`Alt+R`）**：默认内置 `PP-OCRv5_mobile`（ONNX Runtime，零 OpenCV 冗余），大幅消除中文表格/小字错别字；**流式「边认边合成边读」**流水线让整屏千字截图松手约 1 秒即可开口朗读；**按需懒加载 + 5 分钟空闲自动释放内存**，全天挂托盘依然轻量；同时保留 Windows 原生 OCR 作为极速备用与兜底。
+- **划词朗读（`Alt+Q`）**：任意应用选中文本即刻分段朗读，优先 UI Automation 取词并自动剪贴板兜底；再次触发立刻打断旧朗读。
+- **智能排版与听觉降噪**：同步 Android `v0.3.7` 段落重组与清洗引擎，自动跳过裸网址、Markdown 符号、表格分隔线、装饰 Emoji 与 AI 上角标（`[1]` 等），并将列表序号 `1.` / `2.` 自动转为 `1、` / `2、` 避免念成「一点 / 二点」，同时完整保护小数、金额与版本号。
 - **截图保存（`Alt+E`）**：框选保存 PNG 到指定目录，并自动把绝对路径写入剪贴板。
-- **Edge 神经网络语音 + 离线降级**：默认微软晓晓等超自然语音，断网自动平滑降级到本地 SAPI5 语音。
-- **智能中英防误翻**：纯中文或中文夹杂英文术语 0 延迟直读，大段英文自动免 Key 翻译为中文朗读。
-- **开机自启与控制面板**：基于 Fluent Design 的中文设置面板，支持热键冲突检测、日志复制与托盘常驻。
+- **Edge 神经网络语音 + 离线降级**：默认微软晓晓等超自然语音，分段预合成无缝连播，断网自动平滑降级到本地 SAPI5 语音。
+- **段落级智能英译中**：纯中文或中文夹杂 `SAP`/`QACP`/`agent` 等术语 0 延迟直读，英文段落自动免 Key 翻译为中文朗读。
+- **零延迟原生托盘右键菜单**：彻底告别卡顿设置窗口，右键托盘图标直接秒切倍速（`0.8x / 1.0x / 1.2x / 1.5x / 1.8x`）、发音人、识字/语音引擎、自动翻译与开机自启；高级排障支持一键打开 `config.json`、`app.log` 与截图目录。
 
 ### 下载 EXE（GitHub Releases）
 - 稳定版前往 Releases 下载：`https://github.com/liweimin/tts_tool/releases`
-- 推荐下载资产：`tts-reader-uia.exe`（内置 UI Automation 增强，更适合浏览器 / VSCode 等复杂窗口）
+- 推荐下载资产：`tts-reader-uia.exe`（单文件绿色版，内置离线 PP-OCRv5 与 UI Automation 增强）
 
 ### 本地运行（源码）
 
@@ -77,6 +78,7 @@ Win10 / Win11 轻量常驻托盘工具，支持全局热键极速朗读。
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+python scripts\prepare_paddle_models.py
 python src\main.py
 ```
 
@@ -105,6 +107,7 @@ pip install uiautomation
   "enable_auto_translation": true,
   "tts_engine": "edge",
   "edge_voice": "zh-CN-XiaoxiaoNeural",
+  "ocr_engine": "paddle",
   "autostart": true
 }
 ```

@@ -12,5 +12,6 @@
   "enable_auto_translation": true,
   "tts_engine": "edge",
   "edge_voice": "zh-CN-XiaoxiaoNeural",
+  "ocr_engine": "paddle",
   "autostart": true
 }

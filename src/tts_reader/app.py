@@ -18,7 +18,9 @@ from .hotkey import GlobalHotkeyListener
 from .screen_ocr import ScreenOcrReader
 from .selection import get_selected_text
 from .speaker import Speaker
+from .text_formatter import clean_spoken_text
 from .tray import TrayIcon
+from .ui_host import TkUiHost
 from . import translator
 from . import autostart
 
@@ -42,13 +44,17 @@ class ReaderApp:
         text_modifiers, text_vk = parse_hotkey(config.hotkey)
         screenshot_modifiers, screenshot_vk = parse_hotkey(config.screenshot_hotkey)
         save_screenshot_modifiers, save_screenshot_vk = parse_hotkey(config.save_screenshot_hotkey)
+        self._ui_host = TkUiHost()
         self._speaker = Speaker(
             rate=config.tts_rate,
             voice_contains=config.tts_voice_contains,
             engine=config.tts_engine,
             edge_voice=config.edge_voice,
         )
-        self._screen_ocr = ScreenOcrReader()
+        self._screen_ocr = ScreenOcrReader(
+            ocr_engine=config.ocr_engine,
+            ui_host=self._ui_host,
+        )
         self._text_hotkey = GlobalHotkeyListener(
             modifiers=text_modifiers,
             vk=text_vk,
@@ -67,10 +73,14 @@ class ReaderApp:
         self._log_file = log_file or (Path.home() / "AppData" / "Local" / "tts-reader" / "logs" / "app.log")
         self._state_lock = threading.RLock()
         self._tray = TrayIcon(
+            get_config=self.get_config,
+            on_update_config=self.apply_config,
             on_replay=self._on_replay,
             on_read_screenshot=self._on_screenshot_hotkey,
-            on_settings=self._open_settings,
-            on_logs=self._open_logs,
+            on_open_config=self._open_config_file,
+            on_reload_config=self._force_reload_config,
+            on_open_logs=self._open_log_file,
+            on_open_screenshot_dir=self._open_screenshot_dir,
             on_exit=self.request_stop,
         )
         self._shutdown_event = threading.Event()
@@ -81,6 +91,7 @@ class ReaderApp:
 
     def start(self) -> None:
         LOGGER.info("Starting app.")
+        self._ui_host.start()
         self._speaker.start()
         self._screen_ocr.warmup_async()
         self._text_hotkey.start()
@@ -92,9 +103,10 @@ class ReaderApp:
         except Exception:
             LOGGER.exception("Failed to sync autostart setting on launch.")
         LOGGER.info(
-            "App started. Use '%s' for selected text, '%s' for screenshot OCR, '%s' for saving screenshot.",
+            "App started. Use '%s' for selected text, '%s' for screenshot OCR (%s), '%s' for saving screenshot.",
             self._config.hotkey,
             self._config.screenshot_hotkey,
+            self._config.ocr_engine,
             self._config.save_screenshot_hotkey,
         )
 
@@ -113,7 +125,9 @@ class ReaderApp:
         self._text_hotkey.stop()
         self._screenshot_hotkey.stop()
         self._save_screenshot_hotkey.stop()
+        self._screen_ocr.shutdown()
         self._speaker.stop()
+        self._ui_host.stop()
         LOGGER.info("App stopped.")
 
     def request_stop(self) -> None:
@@ -150,31 +164,28 @@ class ReaderApp:
                 speaker.speak("未获取到选中文本")
             return
 
+        text = clean_spoken_text(text)
         if len(text) > config.max_chars:
             text = text[: config.max_chars]
             LOGGER.info("Text truncated to %s chars by max_chars setting.", config.max_chars)
 
         LOGGER.info(
-            "Captured selected text: %s chars via %s (window=%s, capture_ms=%s).",
+            "Captured selected text: %s chars via %s (window=%s, capture_ms=%s, preview=%r).",
             len(text),
             method,
             window_title,
             capture_ms,
+            _text_preview(text),
         )
         if not self._is_latest_request(request_id):
             LOGGER.info("Discarding stale text request id=%s before speak.", request_id)
             return
 
-        if config.enable_auto_translation and not translator.is_mostly_english(text):
-            pass # 是中文等不翻译
-        elif config.enable_auto_translation:
-            LOGGER.info("Text seems to be English, attempting translation...")
-            translated = translator.translate_to_chinese(text)
-            if translated:
-                LOGGER.info("Translation successful.")
-                text = translated
-            else:
-                LOGGER.warning("Translation attempts failed, falling back to original text.")
+        if config.enable_auto_translation:
+            translated_text, translated_any = translator.translate_mixed_text(text)
+            if translated_any:
+                LOGGER.info("Paragraph-level EN->ZH translation applied.")
+                text = translated_text
 
         with self._last_text_lock:
             self._last_text = text
@@ -194,9 +205,43 @@ class ReaderApp:
             request_id,
         )
 
+        stream_gen: int | None = None
+        spoken_parts: list[str] = []
+        emitted_chars = 0
+        translated_any_chunk = False
+        max_chars = config.max_chars
+
+        def _on_ocr_chunk(chunk_text: str) -> None:
+            nonlocal stream_gen, emitted_chars, translated_any_chunk
+            if not self._is_latest_request(request_id):
+                return
+            remaining = max_chars - emitted_chars
+            if remaining <= 0:
+                return
+            piece = chunk_text[:remaining]
+            emitted_chars += len(piece)
+
+            if config.enable_auto_translation:
+                translated_piece, translated = translator.translate_mixed_text(piece)
+                if translated:
+                    translated_any_chunk = True
+                    piece = translated_piece
+
+            if not piece.strip() or not self._is_latest_request(request_id):
+                return
+
+            if stream_gen is None:
+                stream_gen = speaker.begin_stream()
+            spoken_parts.append(piece)
+            speaker.push_stream_chunk(stream_gen, piece)
+
         result = self._screen_ocr.capture_and_read(
             abort_if=lambda: not self._is_latest_request(request_id),
+            on_chunk=_on_ocr_chunk,
         )
+        if stream_gen is not None:
+            speaker.end_stream(stream_gen)
+
         if not self._is_latest_request(request_id):
             LOGGER.info("Discarding stale screenshot request id=%s.", request_id)
             return
@@ -207,7 +252,7 @@ class ReaderApp:
             LOGGER.info("Screenshot capture cancelled by user (window=%s).", window_title)
             return
 
-        if not result.text:
+        if not result.text and not spoken_parts:
             LOGGER.warning(
                 "No text recognized from screenshot (method=%s, window=%s, capture_ms=%s, ocr_ms=%s, pixels=%s).",
                 result.method,
@@ -220,38 +265,24 @@ class ReaderApp:
                 speaker.speak("截图未识别到文本")
             return
 
-        text = result.text
-        if len(text) > config.max_chars:
-            text = text[: config.max_chars]
-            LOGGER.info("Screenshot text truncated to %s chars by max_chars setting.", config.max_chars)
+        full_spoken = "\n".join(spoken_parts) if spoken_parts else (result.text or "")[:max_chars]
+        if translated_any_chunk:
+            LOGGER.info("Paragraph-level EN->ZH translation applied to screenshot text.")
+        if result.text and len(result.text) > max_chars:
+            LOGGER.info("Screenshot text truncated to %s chars by max_chars setting.", max_chars)
 
         LOGGER.info(
-            "Captured screenshot text: %s chars via %s (window=%s, capture_ms=%s, ocr_ms=%s, pixels=%s).",
-            len(text),
+            "Captured screenshot text: %s chars via %s (window=%s, capture_ms=%s, ocr_ms=%s, pixels=%s, preview=%r).",
+            len(full_spoken),
             result.method,
             window_title,
             result.capture_ms,
             result.ocr_ms,
             result.image_pixels,
+            _text_preview(full_spoken),
         )
-        if not self._is_latest_request(request_id):
-            LOGGER.info("Discarding stale screenshot request id=%s before speak.", request_id)
-            return
-            
-        if config.enable_auto_translation and not translator.is_mostly_english(text):
-            pass # 是中文等不翻译
-        elif config.enable_auto_translation:
-            LOGGER.info("Screenshot text seems to be English, attempting translation...")
-            translated = translator.translate_to_chinese(text)
-            if translated:
-                LOGGER.info("Translation successful.")
-                text = translated
-            else:
-                LOGGER.warning("Translation attempts failed, falling back to original text.")
-                
         with self._last_text_lock:
-            self._last_text = text
-        speaker.speak(text)
+            self._last_text = full_spoken
 
     def _on_save_screenshot_hotkey(self) -> None:
         with self._state_lock:
@@ -322,7 +353,7 @@ class ReaderApp:
         return self._apply_config_internal(
             new_config=new_config,
             persist=True,
-            source="control_panel",
+            source="tray_menu",
         )
 
     def _apply_config_internal(
@@ -414,6 +445,9 @@ class ReaderApp:
                         engine=new_config.tts_engine,
                         edge_voice=new_config.edge_voice,
                     )
+                if old_config.ocr_engine != new_config.ocr_engine:
+                    self._screen_ocr.set_ocr_engine(new_config.ocr_engine)
+                    LOGGER.info("OCR engine switched to '%s'.", new_config.ocr_engine)
                 if old_config.autostart != new_config.autostart:
                     try:
                         autostart.sync_autostart(new_config.autostart)
@@ -470,26 +504,40 @@ class ReaderApp:
             return
         ok, message = self._apply_config_internal(config, persist=False, source="config_file")
         if ok:
+            self._tray.refresh_menu()
             LOGGER.info(message)
         else:
             LOGGER.warning(message)
 
-    def _open_settings(self) -> None:
-        self._launch_control_panel("settings")
+    def _force_reload_config(self) -> None:
+        self._config_mtime = None
+        self._reload_config_if_needed()
 
-    def _open_logs(self) -> None:
-        self._launch_control_panel("logs")
-
-    def _launch_control_panel(self, tab: str) -> None:
-        cmd = _build_control_panel_command(
-            tab=tab,
-            config_path=self._config_path,
-            log_path=self._log_file,
-        )
+    def _open_config_file(self) -> None:
         try:
-            subprocess.Popen(cmd)
+            if not self._config_path.exists():
+                write_config(self.get_config(), self._config_path)
+            _open_path_with_shell(self._config_path)
         except Exception:
-            LOGGER.exception("Failed to launch control panel window.")
+            LOGGER.exception("Failed to open config file %s.", self._config_path)
+
+    def _open_log_file(self) -> None:
+        try:
+            if self._log_file.exists():
+                _open_path_with_shell(self._log_file)
+            else:
+                self._log_file.parent.mkdir(parents=True, exist_ok=True)
+                _open_path_with_shell(self._log_file.parent)
+        except Exception:
+            LOGGER.exception("Failed to open log file %s.", self._log_file)
+
+    def _open_screenshot_dir(self) -> None:
+        try:
+            save_dir = _resolve_screenshot_save_dir(self.get_config().screenshot_save_dir)
+            save_dir.mkdir(parents=True, exist_ok=True)
+            _open_path_with_shell(save_dir)
+        except Exception:
+            LOGGER.exception("Failed to open screenshot directory.")
 
     def _next_request_id(self) -> int:
         with self._request_lock:
@@ -501,32 +549,16 @@ class ReaderApp:
             return request_id == self._request_seq
 
 
-def _build_control_panel_command(tab: str, config_path: Path, log_path: Path) -> list[str]:
-    normalized_tab = "logs" if tab == "logs" else "settings"
-    if getattr(sys, "frozen", False):
-        return [
-            sys.executable,
-            "--control-panel",
-            "--tab",
-            normalized_tab,
-            "--config-path",
-            str(config_path),
-            "--log-path",
-            str(log_path),
-        ]
+def _open_path_with_shell(target: Path) -> None:
+    try:
+        os.startfile(str(target.resolve()))
+    except Exception:
+        subprocess.Popen(["explorer", str(target.resolve())])
 
-    src_main = Path(__file__).resolve().parents[1] / "main.py"
-    return [
-        sys.executable,
-        str(src_main),
-        "--control-panel",
-        "--tab",
-        normalized_tab,
-        "--config-path",
-        str(config_path),
-        "--log-path",
-        str(log_path),
-    ]
+
+def _text_preview(text: str, limit: int = 56) -> str:
+    single = " ".join(text.split())
+    return single if len(single) <= limit else single[:limit] + "…"
 
 
 def _active_window_title() -> str:

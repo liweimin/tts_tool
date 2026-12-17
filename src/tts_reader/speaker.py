@@ -7,6 +7,7 @@ from email.utils import parsedate_to_datetime as _parsedate_to_datetime
 import logging
 import os
 from pathlib import Path
+import queue
 import tempfile
 import threading
 import time
@@ -81,6 +82,35 @@ def _stop_and_close_mci(alias: str) -> None:
     _WINMM.mciSendStringW(f"close {alias}", None, 0, None)
 
 
+def _split_speech_chunks(text: str, first_max: int = 120, next_max: int = 260) -> list[str]:
+    """Split long text into natural sentence chunks so TTS speaks the first sentence fast."""
+    remaining = text.strip()
+    if not remaining:
+        return []
+    chunks: list[str] = []
+    limit = first_max
+    while remaining:
+        if len(remaining) <= limit:
+            chunks.append(remaining)
+            break
+        window = remaining[:limit]
+        cut = -1
+        # Prefer paragraph break, then strong sentence punctuation, then clause punctuation, then space
+        for markers in ("\n", "。！？!?", "；;", "，,、", " "):
+            pos = max((window.rfind(ch) for ch in markers), default=-1)
+            if pos >= max(16, limit // 4):
+                cut = pos + 1
+                break
+        if cut <= 0:
+            cut = limit
+        piece = remaining[:cut].strip()
+        if piece:
+            chunks.append(piece)
+        remaining = remaining[cut:].strip()
+        limit = next_max
+    return chunks
+
+
 class Speaker:
     def __init__(
         self,
@@ -100,7 +130,8 @@ class Speaker:
         self._request_event = threading.Event()
         self._state_lock = threading.Lock()
 
-        self._pending_text: str | None = None
+        self._pending_stream_queue: queue.Queue[str | None] | None = None
+        self._active_stream_queue: queue.Queue[str | None] | None = None
         self._pending_rate: int | None = None
         self._pending_voice_contains: str | None = None
         self._pending_engine: str | None = None
@@ -137,27 +168,67 @@ class Speaker:
         if self._startup_error:
             raise RuntimeError("Failed to start speech engine") from self._startup_error
 
-    def speak(self, text: str) -> None:
-        if not text:
-            return
+    def begin_stream(self) -> int:
+        """Start a streaming speech session; returns generation ID for push_stream_chunk/end_stream."""
         with self._state_lock:
             self._generation += 1
-            self._pending_text = text
+            gen = self._generation
+            self._close_old_queues_locked()
+            q: queue.Queue[str | None] = queue.Queue()
+            self._pending_stream_queue = q
+            self._active_stream_queue = q
             self._interrupt_only = False
             self._is_speaking = True
             self._stop_active_playback_locked()
         self._request_event.set()
-        _LOGGER.info("Speech request received (gen=%s): %s chars.", self._generation, len(text))
+        return gen
+
+    def push_stream_chunk(self, gen: int, text: str) -> None:
+        if not text or not text.strip():
+            return
+        pieces = _split_speech_chunks(text, first_max=120, next_max=260)
+        if not pieces:
+            return
+        with self._state_lock:
+            if gen != self._generation or self._active_stream_queue is None:
+                return
+            target_q = self._active_stream_queue
+            for piece in pieces:
+                target_q.put(piece)
+
+    def end_stream(self, gen: int) -> None:
+        with self._state_lock:
+            if gen != self._generation or self._active_stream_queue is None:
+                return
+            self._active_stream_queue.put(None)
+
+    def speak(self, text: str) -> None:
+        if not text or not text.strip():
+            return
+        gen = self.begin_stream()
+        self.push_stream_chunk(gen, text)
+        self.end_stream(gen)
+        _LOGGER.info("Speech request received (gen=%s): %s chars.", gen, len(text))
 
     def interrupt(self) -> None:
         with self._state_lock:
             self._generation += 1
-            self._pending_text = None
+            self._close_old_queues_locked()
+            self._pending_stream_queue = None
+            self._active_stream_queue = None
             self._interrupt_only = True
             self._is_speaking = False
             self._stop_active_playback_locked()
         self._request_event.set()
         _LOGGER.info("Speech interrupt requested (gen=%s).", self._generation)
+
+    def _close_old_queues_locked(self) -> None:
+        for old_q in (self._pending_stream_queue, self._active_stream_queue):
+            if old_q is not None:
+                try:
+                    old_q.put_nowait(None)
+                except Exception:
+                    pass
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -217,19 +288,19 @@ class Speaker:
         while not self._stop_event.is_set():
             self._apply_pending_settings()
 
-            text = None
+            stream_q: queue.Queue[str | None] | None = None
             gen = 0
             with self._state_lock:
                 if self._request_event.is_set():
                     self._request_event.clear()
                     if not self._interrupt_only:
-                        text = self._pending_text
+                        stream_q = self._pending_stream_queue
                         gen = self._generation
-                        self._pending_text = None
+                        self._pending_stream_queue = None
                     self._interrupt_only = False
 
-            if text:
-                self._handle_speech_request(text, gen)
+            if stream_q is not None:
+                self._handle_stream_request(stream_q, gen)
 
             # Wait for next event or timeout
             self._request_event.wait(timeout=0.05)
@@ -304,7 +375,7 @@ class Speaker:
         with self._state_lock:
             return gen == self._generation and not self._stop_event.is_set()
 
-    def _handle_speech_request(self, text: str, gen: int) -> None:
+    def _handle_stream_request(self, stream_q: queue.Queue[str | None], gen: int) -> None:
         if not self._is_gen_active(gen):
             with self._state_lock:
                 if gen == self._generation:
@@ -313,66 +384,143 @@ class Speaker:
 
         with self._state_lock:
             self._is_speaking = True
-        _LOGGER.info("Speech playback starting for gen=%s, engine=%s", gen, self._engine_type)
+        _LOGGER.info("Speech stream starting for gen=%s, engine=%s", gen, self._engine_type)
 
         try:
             if self._engine_type == "edge":
-                success = self._speak_edge_with_fallback(text, gen)
-                if not success and self._is_gen_active(gen):
-                    _LOGGER.warning("Edge-TTS unsuccessful, falling back to SAPI5 for gen=%s", gen)
-                    self._speak_sapi(text, gen)
+                self._speak_edge_stream(stream_q, gen)
             else:
-                self._speak_sapi(text, gen)
+                self._speak_sapi_stream(stream_q, gen)
         finally:
             with self._state_lock:
                 if gen == self._generation:
                     self._is_speaking = False
             _LOGGER.info("Speech playback completed or interrupted for gen=%s", gen)
 
-    def _speak_edge_with_fallback(self, text: str, gen: int) -> bool:
-        edge_file = self._temp_dir / f"tts_{os.getpid()}_{gen}.mp3"
+    def _speak_sapi_stream(self, stream_q: queue.Queue[str | None], gen: int) -> None:
+        while self._is_gen_active(gen):
+            try:
+                chunk = stream_q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if chunk is None:
+                break
+            self._speak_sapi(chunk, gen)
+
+    def _speak_edge_stream(self, stream_q: queue.Queue[str | None], gen: int) -> None:
+        """Synthesize chunks ahead of playback (1-2 chunk lookahead) so playback is gapless."""
         rate_str = _format_edge_rate(self._rate)
+        edge_voice = self._edge_voice
+        ready_q: queue.Queue[tuple[str, Path | None] | None] = queue.Queue(maxsize=2)
 
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        with self._state_lock:
-            self._active_loop = loop
-
-        try:
-            synth_coro = self._async_edge_synthesize(text, self._edge_voice, rate_str, edge_file, gen)
-            task = loop.create_task(synth_coro)
-            with self._state_lock:
-                self._active_async_task = task
-
-            try:
-                synthesized = loop.run_until_complete(task)
-            except asyncio.CancelledError:
-                _LOGGER.info("Edge-TTS task cancelled for gen=%s", gen)
-                _cleanup_file(edge_file)
-                return False
-            except Exception as exc:
-                _LOGGER.warning("Edge-TTS synthesis error (%s): %s", type(exc).__name__, exc)
-                _cleanup_file(edge_file)
-                return False
-            finally:
-                with self._state_lock:
-                    self._active_async_task = None
-        finally:
-            with self._state_lock:
-                self._active_loop = None
-            try:
-                loop.close()
-            except Exception:
-                pass
-
-        if not synthesized or not self._is_gen_active(gen):
-            _cleanup_file(edge_file)
+        def _put_ready(item: tuple[str, Path | None] | None) -> bool:
+            while self._is_gen_active(gen):
+                try:
+                    ready_q.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    continue
             return False
 
+        def _synth_worker() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            with self._state_lock:
+                if gen == self._generation:
+                    self._active_loop = loop
+
+            chunk_idx = 0
+            try:
+                while self._is_gen_active(gen):
+                    try:
+                        chunk_text = stream_q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    if chunk_text is None:
+                        break
+                    chunk_idx += 1
+                    edge_file = self._temp_dir / f"tts_{os.getpid()}_{gen}_{chunk_idx}.mp3"
+                    synthesized = False
+                    try:
+                        task = loop.create_task(
+                            self._async_edge_synthesize(chunk_text, edge_voice, rate_str, edge_file, gen)
+                        )
+                        with self._state_lock:
+                            if gen == self._generation:
+                                self._active_async_task = task
+                        synthesized = loop.run_until_complete(task)
+                    except asyncio.CancelledError:
+                        _cleanup_file(edge_file)
+                        break
+                    except Exception as exc:
+                        _LOGGER.warning("Edge-TTS synthesis error (%s): %s", type(exc).__name__, exc)
+                        _cleanup_file(edge_file)
+                        synthesized = False
+                    finally:
+                        with self._state_lock:
+                            if gen == self._generation:
+                                self._active_async_task = None
+
+                    if not self._is_gen_active(gen):
+                        _cleanup_file(edge_file)
+                        break
+
+                    if not _put_ready((chunk_text, edge_file if synthesized else None)):
+                        _cleanup_file(edge_file)
+                        break
+            finally:
+                with self._state_lock:
+                    if self._active_loop is loop:
+                        self._active_loop = None
+                        self._active_async_task = None
+                try:
+                    loop.close()
+                except Exception:
+                    pass
+                try:
+                    ready_q.put_nowait(None)
+                except Exception:
+                    pass
+
+        worker = threading.Thread(target=_synth_worker, name=f"tts-edge-synth-{gen}", daemon=True)
+        worker.start()
+
         try:
-            return self._play_audio_mci(edge_file, gen)
+            while self._is_gen_active(gen):
+                try:
+                    item = ready_q.get(timeout=0.05)
+                except queue.Empty:
+                    if not worker.is_alive() and ready_q.empty():
+                        break
+                    continue
+                if item is None:
+                    break
+                chunk_text, edge_file = item
+                if not self._is_gen_active(gen):
+                    if edge_file is not None:
+                        _cleanup_file(edge_file)
+                    break
+                if edge_file is not None:
+                    try:
+                        played = self._play_audio_mci(edge_file, gen)
+                    finally:
+                        _cleanup_file(edge_file)
+                    if not played and self._is_gen_active(gen):
+                        _LOGGER.warning("MCI playback failed, falling back to SAPI5 for gen=%s", gen)
+                        self._speak_sapi(chunk_text, gen)
+                else:
+                    _LOGGER.warning("Edge-TTS unsuccessful on chunk, falling back to SAPI5 for gen=%s", gen)
+                    self._speak_sapi(chunk_text, gen)
         finally:
-            _cleanup_file(edge_file)
+            # Drain and delete any prefetched temp MP3 files if interrupted early
+            while True:
+                try:
+                    leftover = ready_q.get_nowait()
+                except queue.Empty:
+                    break
+                if leftover is not None and leftover[1] is not None:
+                    _cleanup_file(leftover[1])
+            worker.join(timeout=1.5)
 
     async def _async_edge_synthesize(
         self, text: str, voice: str, rate: str, output_file: Path, gen: int

@@ -8,9 +8,14 @@ if (-not (Test-Path $python)) {
 # Avoid file lock failures during rebuild.
 Get-Process | Where-Object { $_.ProcessName -eq "tts-reader-uia" } | Stop-Process -Force -ErrorAction SilentlyContinue
 
-& $python -m pip install pyinstaller uiautomation
+& $python -m pip install --only-binary=:all: pyinstaller uiautomation onnxruntime numpy
 if ($LASTEXITCODE -ne 0) {
   throw "Failed to install build dependencies."
+}
+
+& $python scripts\prepare_paddle_models.py
+if ($LASTEXITCODE -ne 0) {
+  throw "Failed to prepare PP-OCRv5 models."
 }
 
 & $python -m PyInstaller `
@@ -22,4 +27,4 @@ if ($LASTEXITCODE -ne 0) {
   throw "PyInstaller UIA build failed."
 }
 
-Write-Output "Build completed: dist\\tts-reader-uia.exe"
+Write-Output "Build completed: dist\tts-reader-uia.exe"

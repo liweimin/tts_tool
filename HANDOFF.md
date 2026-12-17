@@ -4,27 +4,38 @@
 
 ---
 
-# 一、Windows 桌面版交接说明（v0.6.4）
+# 一、Windows 桌面版交接说明（v0.7.0）
 
 ## 1. 当前产品能力
-- Win10 / Win11 轻量托盘常驻工具：
-  - `Alt+Q`：划词朗读（UIA 优先 + 剪贴板兜底，新触发立即打断旧朗读）；
-  - `Alt+R`：全屏内存级框选截图 + Windows 原生 OCR 朗读（不占系统剪贴板）；
+- Win10 / Win11 单文件绿色托盘工具（约 `65 MB`）：
+  - `Alt+Q`：划词朗读（UIA 优先 + 剪贴板兜底，分段极速开口，新触发立即打断旧朗读）；
+  - `Alt+R`：全屏内存级框选截图 + **离线 `PP-OCRv5_mobile` 流式识字朗读**（默认引擎，支持 Windows 原生 OCR 备用兜底；按需懒加载 + 5 分钟空闲自动释放内存；整屏先识前 2～3 行立刻开口播报，后台无缝续认与预合成）；
   - `Alt+E`：框选截图保存 PNG 到指定目录，并将图片绝对路径写入剪贴板。
-- **微软 Edge 神经网络语音**（默认 `zh-CN-XiaoxiaoNeural`，已迁移至 `api.msedgeservices.com` 双端点容灾）+ 本地 SAPI5 无缝离线降级。
-- **智能中英防误翻**：纯中文或中文夹杂英文专有名词（如 `Visual Studio`、`Tabbit Browser`）直接原生混读；大段英文自动免 Key 翻译为中文朗读（Google + MyMemory 双通道）。
+- **微软 Edge 神经网络语音**（默认 `zh-CN-XiaoxiaoNeural`，双端点容灾 + 1～2 段超前预合成零停顿连播）+ 本地 SAPI5 无缝离线降级。
+- **统一排版、听觉降噪与段落级英译中**：同步 Android `v0.3.7` 段落重组与过滤逻辑，自动过滤裸网址、Markdown 符号、分隔线、装饰 Emoji、AI 上角标，并将 `1.`/`2.` 列表序号转为 `1、`、`2、`（避免读成「一点/二点」）；按段落独立判定语种，精准翻译英文段落并保护中文里的 `SAP`/`QACP`/`agent` 等专业词。
+- **纯原生 Win32 托盘右键菜单**：已移除卡顿的 Tkinter/`sv_ttk` 控制面板，右键托盘直接切换倍速（`0.8x / 1.0x / 1.2x / 1.5x / 1.8x`）、发音人、识字/语音引擎、自动翻译与开机自启；「高级与排障」直达 `config.json`、`app.log`、截图目录与配置热重载。
 - **开机自启加固**：绝对路径解析 `config.json`（避免开机工作目录在 `System32` 权限报错），支持 Win11 `StartupApproved` 重置与 `shell:startup` 快捷方式兜底。
 
 ## 2. 核心架构
-- `src/tts_reader/app.py`：主调度与请求抢占
+- `src/tts_reader/app.py`：主调度、流式 OCR→TTS 串联与请求抢占
 - `src/tts_reader/selection.py`：UIA + 剪贴板取词链路
-- `src/tts_reader/screen_ocr.py` & `overlay.py`：全屏透明框选与 Windows 原生 OCR
-- `src/tts_reader/translator.py`：语言检测（`is_mostly_english`）与双通道免 Key 翻译
-- `src/tts_reader/speaker.py`：Edge-TTS 与 SAPI5 离线降级播放
-- `src/tts_reader/control_panel.py` & `tray.py`：Fluent Design 控制面板与托盘菜单
+- `src/tts_reader/paddle_ocr.py`：纯 `ONNX Runtime + NumPy + Pillow`（零 OpenCV）PP-OCRv5_mobile 流式识字、懒加载与 300s 空闲自动卸载
+- `src/tts_reader/text_formatter.py`：版面感知自然段重组、不朗读噪声清洗与列表序号规整
+- `src/tts_reader/screen_ocr.py` & `overlay.py` & `ui_host.py`：单线程常驻 Tk 截屏框选蒙层与双 OCR 引擎调度（`winrt` 按需懒加载）
+- `src/tts_reader/translator.py`：段落级语言检测（`is_english_paragraph` / `translate_mixed_text`）与双通道免 Key 翻译
+- `src/tts_reader/speaker.py`：流式分片 Edge-TTS（1～2 段预合成）与 SAPI5 离线降级播放
+- `src/tts_reader/tray.py`：零延迟 Windows 原生 `pystray` 托盘右键菜单
 - `src/tts_reader/config.py` & `autostart.py`：配置持久化与开机自启
+- `scripts/prepare_paddle_models.py`：自动下载/复用、校验 SHA-256 并注入 ArgMax 的 PP-OCRv5 模型准备脚本
 
-## 3. 默认配置（`config.example.json`）
+## 3. Windows 端防踩坑清单（重要）
+1. **`winrt` 与 `onnxruntime` 的 `msvcp140.dll` 冲突**：`winrt-runtime` 包内附带旧版 VS2019 `msvcp140.dll (14.29)`，若先于 `onnxruntime (VS2022 14.40+)` 加载会导致 `0xC0000005` 崩溃。
+   - 运行时：`screen_ocr.py` 在懒加载 `winrt` 前会先 `ctypes.WinDLL("msvcp140.dll")` 预载新版运行库；
+   - 打包时：`tts-reader-uia.spec` 固定了 PyInstaller 依赖扫描顺序（`onnxruntime` 先于 `winrt`）、过滤掉 `winrt/msvcp140.dll` 并内置系统新版 `msvcp140.dll` / `vcruntime140*.dll`。切勿随意还原为 `collect_all('onnxruntime')` 或移除该过滤逻辑。
+2. **不要重新引入 `sv_ttk` / Tk 设置大窗**：用户明确偏好零卡顿原生托盘右键菜单 + 记事本改 `config.json`；且 `pystray.MenuItem` 回调签名严格限制 0～2 个参数（不可用第 3 个默认参数传值，须用外层闭包捕获）。
+3. **Tk 线程析构安全**：`ui_host.py` 的 `_drain_queue` 必须保持为实例方法（不能是捕获 `root` 的嵌套递归闭包），并在 Tk 线程 `finally` 中释放 `root` 后执行 `gc.collect()`，避免跨线程 GC 触发 `Tcl_AsyncDelete` 崩溃。
+
+## 4. 默认配置（`config.example.json`）
 ```json
 {
   "hotkey": "alt+q",
@@ -40,15 +51,18 @@
   "enable_auto_translation": true,
   "tts_engine": "edge",
   "edge_voice": "zh-CN-XiaoxiaoNeural",
+  "ocr_engine": "paddle",
   "autostart": true
 }
 ```
 
-## 4. 最小回归与打包命令
+## 5. 最小回归与打包命令
+- 准备模型：`python scripts\prepare_paddle_models.py`
 - 语法检查：`python -m compileall src`
-- 单元测试：`$env:PYTHONPATH="src"; python -m unittest discover -s tests`
+- 单元测试：`$env:PYTHONPATH="src"; python -m unittest discover -s tests -v`
 - 冒烟测试：`.\scripts\smoke_test.ps1`
-- 打包 EXE：`.\scripts\build_exe_uia.ps1`（产物 `dist\tts-reader-uia.exe`）
+- 打包 EXE：`.\scripts\build_exe_uia.ps1`（产物 `dist\tts-reader-uia.exe`，约 `65 MB`）
+- 成品 EXE 离线识字自检：`dist\tts-reader-uia.exe --ocr-file <img.png> --ocr-engine paddle --ocr-out out.json`
 - 日志位置：`%LOCALAPPDATA%\tts-reader\logs\app.log`（滚动保留 `app.log` + `app.log.1`）
 - 历史调研归档：`doc/archive/`（早期 `v0.3.x` 优化记录，**请勿将其中的旧结构当作当前现状**）
 

@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-17
+
+### Added & Improved
+- **Windows 端默认升级为离线 `PP-OCRv5_mobile` 高精度识字引擎（零 OpenCV 冗余）**：
+  - 新增纯 `ONNX Runtime + NumPy + Pillow` 实现的 [paddle_ocr.py](src/tts_reader/paddle_ocr.py)，彻底根治 Windows 原生 OCR 在中文密集表格/截图中的高频错别字问题；保留 `Windows 原生 OCR` 作为备用选项，失败自动兜底。
+  - **按需懒加载 + 5 分钟空闲自动释放内存**：启动常驻时不加载模型（0 MB 额外模型内存）；闲置 5 分钟自动卸载释放约 100+ MB 内存，兼顾全天托盘常驻。
+  - **流式「边认边合成边读」流水线**：多核自适应线程（最多 8 线程）+ 整屏先识前 2～3 行即刻推送 Edge-TTS 抢跑播报 + `Speaker` 提前 1～2 段预合成音频，1000+ 字整屏截屏从松手到开口由 6～7 秒缩短至约 1 秒，长文本划词（`Alt+Q`）同步受益。
+- **同步 Android `v0.3.7` 智能排版、朗读降噪与段落级翻译**：
+  - 新增 [text_formatter.py](src/tts_reader/text_formatter.py)，引入同字号行距步进、局部列边界与加粗标题字重识别，自动重组自然段；划词与截屏统一跳过裸网址、Markdown 符号、分隔线、装饰 Emoji 与 AI 引用上角标（`[1]`、`¹²³`、`。1`），并将列表序号 `1.` / `2.` 自动转为 `1、` / `2、` 消除中文语音读成「一点 / 二点」，同时完整保护 `v0.3.7`、`3.14`、`1.5`、`¥9.9`、`25℃`。
+  - [translator.py](src/tts_reader/translator.py) 升级为段落级独立语种判定（`is_english_paragraph` + `translate_mixed_text`），精准翻译纯英文段落并保护中文里的 `SAP`、`QACP`、`agent` 等专业术语。
+- **移除卡顿的 Tk/`sv_ttk` 控制面板，升级为「零延迟 Windows 原生托盘右键菜单」**：
+  - 移除 `control_panel.py` 与 `sv_ttk` 依赖，在 [tray.py](src/tts_reader/tray.py) 直接提供原生 Win32 右键菜单：一键切换倍速（`0.8x` / `1.0x` / `1.2x` / `1.5x` / `1.8x`）、发音人、识字引擎、语音引擎、英文自动翻译与开机自启，并提供「高级与排障」直达 `config.json`、`app.log`、截图目录与热重载。
+- **构建与兼容性加固**：
+  - 新增 [prepare_paddle_models.py](scripts/prepare_paddle_models.py) 校验并自动打包固定版本 `PP-OCRv5` 模型，单文件 `tts-reader-uia.exe` 体积精简控制在约 `65 MB`；
+  - 修复 `winrt-runtime` 内置旧版 `msvcp140.dll (14.29)` 与 `ONNX Runtime (14.40+)` 的 ABI 冲突（打包剔除旧 DLL、内置现代系统运行库并将 `winrt` 改为按需懒加载）。
+
 ## [Android 0.3.7-paddle] - 2026-12-06
 
 ### Added & Improved

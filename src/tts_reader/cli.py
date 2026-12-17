@@ -10,7 +10,6 @@ import signal
 
 from .app import ReaderApp
 from .config import DEFAULT_CONFIG_PATH, get_app_dir, read_config, write_default_config_if_missing
-from .control_panel import run_control_panel
 from .logging_setup import setup_logging
 
 _INSTANCE_LOCK_FILE = None
@@ -27,9 +26,8 @@ def main() -> int:
     _enable_dpi_awareness()
     args = _parse_args()
     config_path = Path(args.config_path).resolve() if args.config_path else DEFAULT_CONFIG_PATH
-    if args.control_panel:
-        log_path = Path(args.log_path) if args.log_path else setup_logging()
-        return run_control_panel(config_path=config_path, log_path=log_path, tab=args.tab)
+    if args.ocr_file:
+        return _run_ocr_file_cli(Path(args.ocr_file), Path(args.ocr_out) if args.ocr_out else None, args.ocr_engine)
 
     log_file = setup_logging()
     logger = logging.getLogger(__name__)
@@ -42,11 +40,12 @@ def main() -> int:
     write_default_config_if_missing(config_path)
     config = read_config(config_path)
     logger.info(
-        "Loaded config: hotkey=%s screenshot_hotkey=%s save_screenshot_hotkey=%s screenshot_save_dir=%s max_chars=%s copy_delay_ms=%s copy_retry_count=%s",
+        "Loaded config: hotkey=%s screenshot_hotkey=%s save_screenshot_hotkey=%s screenshot_save_dir=%s ocr_engine=%s max_chars=%s copy_delay_ms=%s copy_retry_count=%s",
         config.hotkey,
         config.screenshot_hotkey,
         config.save_screenshot_hotkey,
         config.screenshot_save_dir,
+        config.ocr_engine,
         config.max_chars,
         config.copy_delay_ms,
         config.copy_retry_count,
@@ -75,11 +74,48 @@ def main() -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--control-panel", action="store_true")
-    parser.add_argument("--tab", choices=["settings", "logs"], default="settings")
     parser.add_argument("--config-path")
-    parser.add_argument("--log-path")
+    parser.add_argument("--ocr-file")
+    parser.add_argument("--ocr-out")
+    parser.add_argument("--ocr-engine", choices=["paddle", "windows"], default="paddle")
     return parser.parse_args()
+
+
+def _run_ocr_file_cli(image_path: Path, out_path: Path | None, ocr_engine: str) -> int:
+    """Headless OCR self-test / diagnostic helper for verifying frozen EXE builds."""
+    import json
+    import time
+    from PIL import Image
+    from .screen_ocr import ScreenOcrReader
+
+    reader = ScreenOcrReader(ocr_engine=ocr_engine)
+    try:
+        img = Image.open(image_path).convert("RGB")
+        t0 = time.perf_counter()
+        text, method = reader.recognize_image(img)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        payload = {
+            "ok": bool(text),
+            "method": method,
+            "ocr_ms": elapsed_ms,
+            "chars": len(text or ""),
+            "text": text or "",
+        }
+        rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+        if out_path is not None:
+            out_path.write_text(rendered, encoding="utf-8")
+        else:
+            print(rendered)
+        return 0 if text else 1
+    except Exception as exc:
+        err = f"ERROR: {type(exc).__name__}: {exc}"
+        if out_path is not None:
+            out_path.write_text(err, encoding="utf-8")
+        else:
+            print(err)
+        return 1
+    finally:
+        reader.shutdown()
 
 
 def _acquire_instance_lock() -> bool:
