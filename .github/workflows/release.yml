@@ -56,11 +56,15 @@ jobs:
       - name: Verify Frozen EXE PP-OCRv5
         shell: pwsh
         run: |
-          python -c "from PIL import Image, ImageDraw; img = Image.new('RGB', (420, 90), (255, 255, 255)); d = ImageDraw.Draw(img); d.text((20, 30), '1. Hello AI 2026 OCR Check', fill=(0, 0, 0)); img.save('ci_ocr_test.png')"
-          $p = Start-Process -FilePath 'dist\tts-reader-uia.exe' -ArgumentList '--ocr-file', 'ci_ocr_test.png', '--ocr-engine', 'paddle', '--ocr-out', 'ci_ocr_out.json' -Wait -PassThru
-          if (Test-Path 'ci_ocr_out.json') { Get-Content 'ci_ocr_out.json' -Encoding UTF8 }
+          $imgPath = Join-Path $PWD 'ci_ocr_test.png'
+          $outPath = Join-Path $PWD 'ci_ocr_out.json'
+          python -c "from PIL import Image, ImageDraw; img = Image.new('RGB', (420, 90), (255, 255, 255)); d = ImageDraw.Draw(img); d.text((20, 30), '1. Hello AI 2026 OCR Check', fill=(0, 0, 0)); img.save(r'$imgPath')"
+          $p = Start-Process -FilePath 'dist\tts-reader-uia.exe' -ArgumentList '--ocr-file', "`"$imgPath`"", '--ocr-engine', 'paddle', '--ocr-out', "`"$outPath`"" -Wait -PassThru
+          if (Test-Path $outPath) { Get-Content $outPath -Encoding UTF8 }
           if ($p.ExitCode -ne 0) { throw "Frozen EXE PP-OCRv5 check failed with exit code $($p.ExitCode)" }
-          Remove-Item 'ci_ocr_test.png', 'ci_ocr_out.json' -ErrorAction SilentlyContinue
+          $raw = Get-Content $outPath -Raw -Encoding UTF8
+          if ($raw -notmatch 'overlay-paddle-ocr') { throw "Expected overlay-paddle-ocr in CI verification output!" }
+          Remove-Item $imgPath, $outPath -ErrorAction SilentlyContinue
 
       - name: Generate SHA256
         shell: pwsh

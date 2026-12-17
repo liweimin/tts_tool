@@ -16,6 +16,13 @@ _INSTANCE_LOCK_FILE = None
 
 
 def main() -> int:
+    _enable_dpi_awareness()
+    args = _parse_args()
+    # Resolve caller-supplied CLI paths BEFORE switching cwd to app_dir
+    ocr_file_path = Path(args.ocr_file).resolve() if args.ocr_file else None
+    ocr_out_path = Path(args.ocr_out).resolve() if args.ocr_out else None
+    cli_config_path = Path(args.config_path).resolve() if args.config_path else None
+
     try:
         app_dir = get_app_dir()
         if app_dir.exists():
@@ -23,11 +30,9 @@ def main() -> int:
     except Exception:
         pass
 
-    _enable_dpi_awareness()
-    args = _parse_args()
-    config_path = Path(args.config_path).resolve() if args.config_path else DEFAULT_CONFIG_PATH
-    if args.ocr_file:
-        return _run_ocr_file_cli(Path(args.ocr_file), Path(args.ocr_out) if args.ocr_out else None, args.ocr_engine)
+    config_path = cli_config_path or DEFAULT_CONFIG_PATH
+    if ocr_file_path is not None:
+        return _run_ocr_file_cli(ocr_file_path, ocr_out_path, args.ocr_engine)
 
     log_file = setup_logging()
     logger = logging.getLogger(__name__)
