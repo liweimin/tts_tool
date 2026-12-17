@@ -133,10 +133,17 @@ class TestPaddleOcrAndStreaming(unittest.TestCase):
             "第二句继续补充一些测试说明文字，验证切分逻辑是否在标点处断开。"
             "第三句再追加更长的一段话用于检查多段切分效果，确认不会把句子硬生生截断在半中间。"
         )
-        chunks = speaker._split_speech_chunks(long_text, first_max=40, next_max=60)
+        chunks = speaker._split_speech_chunks(long_text, first_max=40, next_max=60, min_tail_chars=15)
         self.assertGreaterEqual(len(chunks), 2)
         self.assertTrue(chunks[0].endswith("。"))
         self.assertEqual("".join(chunks), long_text)
+
+    def test_speaker_chunk_splitter_avoids_orphan_last_sentence_and_short_splits(self):
+        # 147-char selection (<=240 single_shot_max) stays in 1 single request
+        medium = "愿将今日共读的一点清明，回向所有为了生活而奔波的人。" * 6
+        self.assertEqual(len(speaker._split_speech_chunks(medium, single_shot_max=240)), 1)
+        # Streaming chunk slightly over 120 chars (147 chars) merges short tail (<55 chars) into 1 chunk
+        self.assertEqual(len(speaker._split_speech_chunks(medium, first_max=120, next_max=280, min_tail_chars=55)), 1)
 
 
 class TestConfigAndNativeTray(unittest.TestCase):

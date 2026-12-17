@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-17
+
+### Fixed & Improved
+- **彻底修复短中段文本「最后一句延迟 30 秒才读出或未读出」问题**：
+  - [speaker.py](src/tts_reader/speaker.py) 优化分片策略：划词朗读 `<= 240 字` 直接整段单次请求合成（恢复 `v0.6.4` 对中短段落的一次性连贯体验并减少一半 Edge-TTS 连接频次）；长文本与流式分片增加 **55 字防孤儿尾句合并**，避免把最后二三十字拆成单独请求。
+  - **收紧 Edge-TTS 超时并同步安卓端主端点退避重试**：显式设置 `connect_timeout=6s`、`receive_timeout=12s`（替代 `edge-tts` 默认 60 秒静默干等），主端点遇到临时 `1013` 限流/超时后间隔 `0.45s` 自动用全新连接重试一次再回退备用节点与本地 SAPI5。
+  - 新增每片合成耗时日志（`Edge-TTS chunk #N ready (X chars in Yms)`），便于排查网络抖动。
+
 ## [0.7.0] - 2026-12-17
 
 ### Added & Improved

@@ -82,15 +82,23 @@ def _stop_and_close_mci(alias: str) -> None:
     _WINMM.mciSendStringW(f"close {alias}", None, 0, None)
 
 
-def _split_speech_chunks(text: str, first_max: int = 120, next_max: int = 260) -> list[str]:
-    """Split long text into natural sentence chunks so TTS speaks the first sentence fast."""
+def _split_speech_chunks(
+    text: str,
+    first_max: int = 120,
+    next_max: int = 280,
+    single_shot_max: int = 0,
+    min_tail_chars: int = 55,
+) -> list[str]:
+    """Split long text into natural sentence chunks while avoiding tiny orphan tail chunks."""
     remaining = text.strip()
     if not remaining:
         return []
+    if single_shot_max > 0 and len(remaining) <= single_shot_max:
+        return [remaining]
     chunks: list[str] = []
     limit = first_max
     while remaining:
-        if len(remaining) <= limit:
+        if len(remaining) <= limit or len(remaining) <= limit + min_tail_chars:
             chunks.append(remaining)
             break
         window = remaining[:limit]
@@ -103,6 +111,9 @@ def _split_speech_chunks(text: str, first_max: int = 120, next_max: int = 260) -
                 break
         if cut <= 0:
             cut = limit
+        if len(remaining) - cut < min_tail_chars:
+            chunks.append(remaining)
+            break
         piece = remaining[:cut].strip()
         if piece:
             chunks.append(piece)
@@ -183,10 +194,16 @@ class Speaker:
         self._request_event.set()
         return gen
 
-    def push_stream_chunk(self, gen: int, text: str) -> None:
+    def push_stream_chunk(self, gen: int, text: str, single_shot_max: int = 0) -> None:
         if not text or not text.strip():
             return
-        pieces = _split_speech_chunks(text, first_max=120, next_max=260)
+        pieces = _split_speech_chunks(
+            text,
+            first_max=120,
+            next_max=280,
+            single_shot_max=single_shot_max,
+            min_tail_chars=55,
+        )
         if not pieces:
             return
         with self._state_lock:
@@ -206,7 +223,9 @@ class Speaker:
         if not text or not text.strip():
             return
         gen = self.begin_stream()
-        self.push_stream_chunk(gen, text)
+        # Keep short/medium selections (<=240 chars) in a single Edge-TTS request to halve
+        # connection burst rate and eliminate orphan last-sentence stalls.
+        self.push_stream_chunk(gen, text, single_shot_max=240)
         self.end_stream(gen)
         _LOGGER.info("Speech request received (gen=%s): %s chars.", gen, len(text))
 
@@ -441,6 +460,7 @@ class Speaker:
                     chunk_idx += 1
                     edge_file = self._temp_dir / f"tts_{os.getpid()}_{gen}_{chunk_idx}.mp3"
                     synthesized = False
+                    synth_t0 = time.perf_counter()
                     try:
                         task = loop.create_task(
                             self._async_edge_synthesize(chunk_text, edge_voice, rate_str, edge_file, gen)
@@ -460,6 +480,16 @@ class Speaker:
                         with self._state_lock:
                             if gen == self._generation:
                                 self._active_async_task = None
+
+                    if synthesized:
+                        synth_ms = int((time.perf_counter() - synth_t0) * 1000)
+                        _LOGGER.info(
+                            "Edge-TTS chunk #%d ready for gen=%s (%d chars in %dms).",
+                            chunk_idx,
+                            gen,
+                            len(chunk_text),
+                            synth_ms,
+                        )
 
                     if not self._is_gen_active(gen):
                         _cleanup_file(edge_file)
@@ -525,15 +555,31 @@ class Speaker:
     async def _async_edge_synthesize(
         self, text: str, voice: str, rate: str, output_file: Path, gen: int
     ) -> bool:
-        endpoints = [_EDGE_WSS_URL_PRIMARY, _EDGE_WSS_URL_LEGACY]
+        # Retry primary endpoint once with short backoff (fresh WebSocket/MUID) on transient 1013/timeout
+        # before trying legacy endpoint, with tight 6s/12s timeouts instead of edge-tts's 60s default.
+        attempts = [
+            (_EDGE_WSS_URL_PRIMARY, 0.0, "primary"),
+            (_EDGE_WSS_URL_PRIMARY, 0.45, "primary-retry"),
+            (_EDGE_WSS_URL_LEGACY, 0.25, "legacy"),
+        ]
         last_exc: Exception | None = None
 
-        for idx, url in enumerate(endpoints):
+        for idx, (url, wait_sec, label) in enumerate(attempts):
             if not self._is_gen_active(gen):
                 return False
+            if wait_sec > 0:
+                await asyncio.sleep(wait_sec)
+                if not self._is_gen_active(gen):
+                    return False
             _set_edge_wss_url(url)
             try:
-                communicate = edge_tts.Communicate(text, voice, rate=rate)
+                communicate = edge_tts.Communicate(
+                    text,
+                    voice,
+                    rate=rate,
+                    connect_timeout=6,
+                    receive_timeout=12,
+                )
                 with open(output_file, "wb") as f:
                     async for chunk in communicate.stream():
                         if not self._is_gen_active(gen):
@@ -547,9 +593,10 @@ class Speaker:
             except Exception as exc:
                 last_exc = exc
                 _cleanup_file(output_file)
-                if idx == 0 and self._is_gen_active(gen):
+                if idx < len(attempts) - 1 and self._is_gen_active(gen):
                     _LOGGER.warning(
-                        "Primary Edge-TTS endpoint failed (%s: %s), retrying legacy endpoint...",
+                        "Edge-TTS attempt '%s' failed (%s: %s), trying next...",
+                        label,
                         type(exc).__name__,
                         exc,
                     )
