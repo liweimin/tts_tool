@@ -289,4 +289,41 @@ class CoreLogicTest {
         assertTrue(TextTranslator.isEnglishParagraph(mixed.substring(ranges[2].first, ranges[2].last + 1)))
         assertTrue(TextTranslator.isMostlyEnglish(mixed))
     }
+
+    @Test
+    fun edgeHealthTrackerEntersCooldownAfterTwoConsecutiveFailuresAndAutoRecovers() {
+        val tracker = EdgeHealthTracker(failureThreshold = 2, cooldownMs = 120_000L)
+        val t0 = 1_000_000L
+
+        // 初始允许走微软在线语音
+        assertTrue(tracker.shouldUseEdge(t0))
+        assertEquals(0L, tracker.remainingCooldownSeconds(t0))
+
+        // 第 1 屏超时：不触发冷却，下一屏立刻恢复试探微软
+        assertFalse(tracker.recordScreenFailure(t0))
+        assertTrue(tracker.shouldUseEdge(t0 + 5_000L))
+
+        // 如果中途成功 1 次，失败计数立刻清零
+        tracker.recordSuccess()
+        assertFalse(tracker.recordScreenFailure(t0 + 10_000L))
+        assertTrue(tracker.shouldUseEdge(t0 + 11_000L))
+
+        // 连续第 2 屏超时：触发 2 分钟冷却期
+        assertTrue(tracker.recordScreenFailure(t0 + 15_000L))
+        assertFalse(tracker.shouldUseEdge(t0 + 16_000L))
+        assertTrue(tracker.remainingCooldownSeconds(t0 + 16_000L) in 118L..120L)
+
+        // 冷却未满（1分59秒）仍直走本地
+        assertFalse(tracker.shouldUseEdge(t0 + 15_000L + 119_000L))
+
+        // 2 分钟到期：自动恢复试探微软语音
+        assertTrue(tracker.shouldUseEdge(t0 + 15_000L + 120_000L))
+        assertEquals(0L, tracker.remainingCooldownSeconds(t0 + 15_000L + 120_000L))
+
+        // 恢复后若成功，彻底清零；若再次失败，继续立即进入下一轮 2 分钟冷却
+        assertTrue(tracker.recordScreenFailure(t0 + 200_000L))
+        assertFalse(tracker.shouldUseEdge(t0 + 205_000L))
+        tracker.recordSuccess()
+        assertTrue(tracker.shouldUseEdge(t0 + 206_000L))
+    }
 }

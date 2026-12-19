@@ -1,4 +1,4 @@
-# AI朗读 Paddle（Android 0.3.7）
+# AI朗读 Paddle（Android 0.3.8）
 
 面向手机场景（特别是小米手机 + 边听音乐边朗读 ChatGPT / Gemini / 微信 / 小红书内容）打造的极简原生安卓客户端。
 
@@ -34,7 +34,7 @@
 
 ## 构建 Paddle 版
 
-默认应用 ID 为 `com.liweimin.ttsreader.paddle`（`versionCode = 13`，`versionName = 0.3.7-paddle`）。使用 JDK 17、Gradle 8.9 和 Android SDK 35，在 `android/` 下运行。
+默认应用 ID 为 `com.liweimin.ttsreader.paddle`（`versionCode = 14`，`versionName = 0.3.8-paddle`）。使用 JDK 17、Gradle 8.9 和 Android SDK 35，在 `android/` 下运行。
 
 ```text
 gradle testDebugUnitTest assembleRelease -PabiFilter=arm64 --no-daemon

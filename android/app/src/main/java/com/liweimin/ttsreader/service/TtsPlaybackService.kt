@@ -43,6 +43,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -106,10 +109,17 @@ class TtsPlaybackService : Service() {
         val requestBoundaries: Boolean,
     ) {
         private val lock = Any()
+        // 严格串行化同一屏的微软 WebSocket 合成：同一时刻最多只有 1 条在线合成连接，
+        // 彻底避免 300ms 内双线并发触发微软免费端点的静默挂起限流。
+        private val synthesisMutex = Mutex()
         private val entries = mutableListOf<ChunkEntry>()
         private val synthesisJobs = mutableListOf<CompletableDeferred<SynthesizedChunk>?>()
         private val globalClauses = mutableListOf<InteractiveClause>()
         val isComplete = AtomicBoolean(false)
+        private val degradedToLocal = AtomicBoolean(false)
+        private val recordedScreenFallback = AtomicBoolean(false)
+
+        fun isEdgeActive(): Boolean = useEdgeEngine && !degradedToLocal.get()
 
         fun appendStage(
             chunks: List<TextChunker.TextChunk>,
@@ -159,6 +169,7 @@ class TtsPlaybackService : Service() {
             voiceId: String,
             speechRate: Float,
             isOnline: () -> Boolean,
+            isFirstChunk: Boolean = (idx == 0),
         ): CompletableDeferred<SynthesizedChunk>? = synchronized(lock) {
             if (idx !in entries.indices) return null
             synthesisJobs[idx]?.let { return it }
@@ -167,22 +178,38 @@ class TtsPlaybackService : Service() {
             synthesisJobs[idx] = deferred
             scope.launch(Dispatchers.IO) {
                 val result = try {
-                    if (!useEdgeEngine || !isOnline()) {
-                        SynthesizedChunk(null, emptyList())
-                    } else {
-                        val res = EdgeTtsClient.synthesizeWithTimings(
-                            text = chunkText,
-                            voiceId = voiceId,
-                            speechRate = speechRate,
-                            requestBoundaries = requestBoundaries,
-                        )
-                        SynthesizedChunk(res.mp3Bytes, res.wordBoundaries)
+                    synthesisMutex.withLock {
+                        if (!isEdgeActive() || !isOnline()) {
+                            SynthesizedChunk(null, emptyList())
+                        } else {
+                            val res = EdgeTtsClient.synthesizeWithTimings(
+                                text = chunkText,
+                                voiceId = voiceId,
+                                speechRate = speechRate,
+                                requestBoundaries = requestBoundaries,
+                                isFirstChunk = isFirstChunk,
+                            )
+                            EdgeTtsClient.recordScreenSuccess()
+                            SynthesizedChunk(res.mp3Bytes, res.wordBoundaries)
+                        }
                     }
                 } catch (e: CancellationException) {
                     deferred.cancel(e)
                     throw e
                 } catch (e: Exception) {
-                    AppLogger.w(TAG, "Edge-TTS failed on chunk ${idx + 1}, will fallback to local TTS", e)
+                    // 本屏一旦出现微软超时/故障，立即降级本屏剩余分片走本地离线语音，避免每段反复卡 6 秒；
+                    // 下一屏截屏会自动恢复尝试微软（若连续 2 屏均超时则自动冷却 2 分钟）。
+                    degradedToLocal.set(true)
+                    val enteredCooldown = if (recordedScreenFallback.compareAndSet(false, true) && isOnline()) {
+                        EdgeTtsClient.recordScreenFallback()
+                    } else {
+                        false
+                    }
+                    if (enteredCooldown) {
+                        AppLogger.w(TAG, "Edge-TTS failed on chunk ${idx + 1} (${e.message}); falling back to local TTS and entering 2-min cooldown.")
+                    } else {
+                        AppLogger.w(TAG, "Edge-TTS failed on chunk ${idx + 1} (${e.message}); falling back to local TTS for this screen.")
+                    }
                     SynthesizedChunk(null, emptyList())
                 }
                 deferred.complete(result)
@@ -311,12 +338,18 @@ class TtsPlaybackService : Service() {
                 val settings = settingsRepository.getCurrent()
                 latestSettings = settings
                 val online = isNetworkAvailable()
-                val useEdgeEngine = settings.engine == TtsEngineType.EDGE && online
+                val edgeAllowedByHealth = EdgeTtsClient.shouldUseEdgeNow()
+                val useEdgeEngine = settings.engine == TtsEngineType.EDGE && online && edgeAllowedByHealth
                 if (useEdgeEngine) {
                     // 截屏跑 OCR 期间并行预热 Edge-TTS DNS/TLS 连接，首句合成再快一拍
                     launch(Dispatchers.IO) { EdgeTtsClient.prewarmConnection() }
                 } else if (settings.engine == TtsEngineType.EDGE && !online) {
                     AppLogger.i(TAG, "No active internet connection detected; switching immediately to local offline TTS.")
+                } else if (settings.engine == TtsEngineType.EDGE && !edgeAllowedByHealth) {
+                    AppLogger.i(
+                        TAG,
+                        "Edge-TTS in cooldown (${EdgeTtsClient.remainingCooldownSeconds()}s left); using local offline TTS directly.",
+                    )
                 }
 
                 val playlist = DynamicPlaylist(
@@ -373,23 +406,24 @@ class TtsPlaybackService : Service() {
                             totalChunks = totalNow,
                         )
                     }
-                    // 后台第 2 段 OCR 到达时立刻按顺序预合成后半屏全部分片，避免播到或跳到后半屏时再次等待合成
-                    if (!isStage1 && useEdgeEngine && chunks.isNotEmpty()) {
+                    // 后台第 2 段 OCR 到达时顺序排入串行合成队列（受 synthesisMutex 保护，等第 1 片完成后立即自动接力预合成，绝不同时双连微软）
+                    if (!isStage1 && playlist.isEdgeActive() && chunks.isNotEmpty()) {
                         val stage2EndIdx = addedStartIdx + chunks.size
                         serviceScope.launch(Dispatchers.IO) {
                             for (prefetchIdx in addedStartIdx until stage2EndIdx) {
-                                if (!isGenActive(gen)) break
+                                if (!isGenActive(gen) || !playlist.isEdgeActive()) break
                                 val job = playlist.getOrStartSynthesis(
                                     idx = prefetchIdx,
                                     scope = serviceScope,
                                     voiceId = latestSettings.edgeVoice,
                                     speechRate = latestSettings.speechRate,
                                     isOnline = ::isNetworkAvailable,
+                                    isFirstChunk = false,
                                 )
-                                AppLogger.i(TAG, "Prefetching stage2 TTS chunk #${prefetchIdx + 1}/$stage2EndIdx in background.")
+                                AppLogger.i(TAG, "Queued stage2 TTS chunk #${prefetchIdx + 1}/$stage2EndIdx for serial background prefetch.")
                                 try {
-                                    job?.await()
-                                    if (isGenActive(gen)) {
+                                    val res = job?.await()
+                                    if (isGenActive(gen) && res?.mp3Bytes != null) {
                                         AppLogger.i(TAG, "Stage2 TTS chunk #${prefetchIdx + 1}/$stage2EndIdx cached in RAM.")
                                     }
                                 } catch (_: CancellationException) {
@@ -416,7 +450,12 @@ class TtsPlaybackService : Service() {
                             PlaybackStateStore.updateState {
                                 it.copy(
                                     phase = PlaybackPhase.PREPARING,
-                                    statusText = if (useEdgeEngine) "正在合成语音…" else "无网 · 离线语音准备中…",
+                                    statusText = when {
+                                        useEdgeEngine -> "正在合成语音…"
+                                        !online -> "无网 · 离线语音准备中…"
+                                        !edgeAllowedByHealth -> "本地语音准备中…"
+                                        else -> "离线语音准备中…"
+                                    },
                                     currentChunk = 1,
                                     totalChunks = playlist.size(),
                                 )
@@ -548,25 +587,21 @@ class TtsPlaybackService : Service() {
             val clauses = entry.clauses
             val globalStart = entry.globalStartIndex
 
-            // 预合成下一片（保持零间隔流水线）
-            if (playlist.useEdgeEngine && currentChunkIdx + 1 < totalNow) {
-                playlist.getOrStartSynthesis(
-                    idx = currentChunkIdx + 1,
-                    scope = serviceScope,
-                    voiceId = latestSettings.edgeVoice,
-                    speechRate = latestSettings.speechRate,
-                    isOnline = ::isNetworkAvailable,
-                )
-            }
-
-            val synthesized = if (playlist.useEdgeEngine) {
-                playlist.getOrStartSynthesis(
+            // 仅先合成当前待播分片（串行队列会在当前片一完成后立刻自动接力预合成下一片，避免首句发声前并发双连）
+            val synthesized = if (playlist.isEdgeActive()) {
+                val deferred = playlist.getOrStartSynthesis(
                     idx = currentChunkIdx,
                     scope = serviceScope,
                     voiceId = latestSettings.edgeVoice,
                     speechRate = latestSettings.speechRate,
                     isOnline = ::isNetworkAvailable,
-                )?.await()
+                    isFirstChunk = (currentChunkIdx == 0),
+                )
+                if (deferred != null) {
+                    awaitSynthesisOrJump(deferred, gen)
+                } else {
+                    null
+                }
             } else {
                 null
             }
@@ -579,6 +614,18 @@ class TtsPlaybackService : Service() {
             if (pausedFlow.value) {
                 awaitResumeOrCommand()
                 continue
+            }
+
+            // 当前片已合成完毕即将开口：立刻排入下一片后台串行预合成（此时零并发，且提前 10 秒缓好）
+            if (playlist.isEdgeActive() && currentChunkIdx + 1 < totalNow) {
+                playlist.getOrStartSynthesis(
+                    idx = currentChunkIdx + 1,
+                    scope = serviceScope,
+                    voiceId = latestSettings.edgeVoice,
+                    speechRate = latestSettings.speechRate,
+                    isOnline = ::isNetworkAvailable,
+                    isFirstChunk = false,
+                )
             }
 
             val mp3Bytes = synthesized?.mp3Bytes
@@ -669,6 +716,41 @@ class TtsPlaybackService : Service() {
 
             currentChunkIdx++
             startClauseLocalIdx = 0
+        }
+    }
+
+    /**
+     * 等待指定分片合成完成；若等待期间用户点击了其他句子（触发跳句）或暂停/停止，则 0ms 立刻唤醒不死等旧分片。
+     */
+    private suspend fun awaitSynthesisOrJump(
+        deferred: CompletableDeferred<SynthesizedChunk>,
+        gen: Long,
+    ): SynthesizedChunk? {
+        if (deferred.isCompleted) {
+            return runCatching { deferred.await() }.getOrNull()
+        }
+        val cmdSnapshot = commandVersion.value
+        val jumpSignal = CompletableDeferred<Unit>()
+        val watcher = serviceScope.launch {
+            try {
+                commandVersion.first {
+                    it != cmdSnapshot && (pendingJump != null || pausedFlow.value || !isGenActive(gen))
+                }
+                jumpSignal.complete(Unit)
+            } catch (_: CancellationException) {
+            }
+        }
+        return try {
+            select<SynthesizedChunk?> {
+                deferred.onAwait { it }
+                jumpSignal.onAwait { null }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } finally {
+            watcher.cancel()
         }
     }
 
@@ -788,9 +870,15 @@ class TtsPlaybackService : Service() {
             activeGlobalClauses = flatInteractive
             PlaybackStateStore.updateInteractiveClauses(flatInteractive)
 
-            val useEdgeEngine = settings.engine == TtsEngineType.EDGE && online
+            val edgeAllowedByHealth = EdgeTtsClient.shouldUseEdgeNow()
+            val useEdgeEngine = settings.engine == TtsEngineType.EDGE && online && edgeAllowedByHealth
             if (settings.engine == TtsEngineType.EDGE && !online) {
                 AppLogger.i(TAG, "No active internet connection detected; switching immediately to local offline TTS.")
+            } else if (settings.engine == TtsEngineType.EDGE && !edgeAllowedByHealth) {
+                AppLogger.i(
+                    TAG,
+                    "Edge-TTS in cooldown (${EdgeTtsClient.remainingCooldownSeconds()}s left); using local offline TTS directly.",
+                )
             }
 
             PlaybackStateStore.updateState {
@@ -875,7 +963,9 @@ class TtsPlaybackService : Service() {
                                 voiceId = settings.edgeVoice,
                                 speechRate = settings.speechRate,
                                 requestBoundaries = requestBoundaries,
+                                isFirstChunk = (idx == 0),
                             )
+                            EdgeTtsClient.recordScreenSuccess()
                             SynthesizedChunk(res.mp3Bytes, res.wordBoundaries)
                         }
                     } catch (e: CancellationException) {

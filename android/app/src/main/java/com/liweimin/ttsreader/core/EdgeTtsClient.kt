@@ -1,10 +1,14 @@
 package com.liweimin.ttsreader.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -21,15 +25,65 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
 
 /**
+ * 微软 Edge 神经网络语音健康与熔断追踪器：
+ * - 平时默认优先走微软在线语音；
+ * - 连续 [failureThreshold] 屏均超时/失败时进入 [cooldownMs]（默认 2 分钟）冷却期，冷却期内新截屏直接秒走本地语音；
+ * - 冷却到期后下一次截屏自动恢复试探微软语音；任意一次成功立即清空连续失败计数。
+ */
+internal class EdgeHealthTracker(
+    private val failureThreshold: Int = 2,
+    private val cooldownMs: Long = 2 * 60_000L,
+) {
+    private var consecutiveFailures: Int = 0
+    private var cooldownUntilMs: Long = 0L
+
+    @Synchronized
+    fun shouldUseEdge(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (cooldownUntilMs <= 0L) return true
+        if (nowMs >= cooldownUntilMs) {
+            cooldownUntilMs = 0L
+            return true
+        }
+        return false
+    }
+
+    @Synchronized
+    fun remainingCooldownSeconds(nowMs: Long = System.currentTimeMillis()): Long {
+        if (cooldownUntilMs <= nowMs) return 0L
+        return ((cooldownUntilMs - nowMs) + 999L) / 1000L
+    }
+
+    @Synchronized
+    fun recordSuccess() {
+        consecutiveFailures = 0
+        cooldownUntilMs = 0L
+    }
+
+    /** 返回 true 表示本次失败已触发冷却期。 */
+    @Synchronized
+    fun recordScreenFailure(nowMs: Long = System.currentTimeMillis()): Boolean {
+        consecutiveFailures++
+        if (consecutiveFailures >= failureThreshold) {
+            cooldownUntilMs = nowMs + cooldownMs
+            return true
+        }
+        return false
+    }
+}
+
+/**
  * 微软 Edge 神经网络语音 WebSocket 客户端（纯 Kotlin 实现，协议与最新版 edge-tts 完全一致）：
- * - 主端点：api.msedgeservices.com（支持 2026-10 微软迁移后的新接口）
- * - 备用端点：speech.platform.bing.com
- * - 自动处理 Sec-MS-GEC DRM 签名与 403 时钟偏移校准
+ * - 仅使用现行主端点 api.msedgeservices.com（已移除废弃旧端点，避免额外超时拖延）；
+ * - 移除 pingInterval(20s) 防止僵尸 WebSocket 被心跳无限续命；
+ * - 每次合成均有严格「首包音频超时 + 协程总硬超时」，首片单次 3.5s 失败后立即换全新连接抢救 1 次（总上限约 6.5s），
+ *   超时立刻抛错供上层秒切本地离线语音，彻底告别干等数十秒。
  */
 object EdgeTtsClient {
 
@@ -42,8 +96,34 @@ object EdgeTtsClient {
 
     private const val WSS_URL_PRIMARY =
         "wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1?Ocp-Apim-Subscription-Key=$TRUSTED_CLIENT_TOKEN"
-    private const val WSS_URL_LEGACY =
-        "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=$TRUSTED_CLIENT_TOKEN"
+
+    private data class AttemptBudget(
+        val delayBeforeMs: Long,
+        val firstAudioTimeoutMs: Long,
+        val totalTimeoutMs: Long,
+    )
+
+    // 首片快响预算：第 1 次 2.6s 无首包 / 3.6s 总硬超时 → 换全新连接抢救 1 次（2.4s / 3.0s），总计最坏 ~6.6s（首包假死约 ~5.2s）
+    private val FIRST_CHUNK_BUDGETS = listOf(
+        AttemptBudget(delayBeforeMs = 0L, firstAudioTimeoutMs = 2_600L, totalTimeoutMs = 3_600L),
+        AttemptBudget(delayBeforeMs = 180L, firstAudioTimeoutMs = 2_400L, totalTimeoutMs = 3_000L),
+    )
+
+    // 后台后半屏大片预算（此时首片正在朗读，无需焦虑，但同样严禁无限挂死）
+    private val BACKGROUND_CHUNK_BUDGETS = listOf(
+        AttemptBudget(delayBeforeMs = 0L, firstAudioTimeoutMs = 3_500L, totalTimeoutMs = 8_000L),
+        AttemptBudget(delayBeforeMs = 250L, firstAudioTimeoutMs = 3_000L, totalTimeoutMs = 7_000L),
+    )
+
+    internal val healthTracker = EdgeHealthTracker()
+
+    fun shouldUseEdgeNow(): Boolean = healthTracker.shouldUseEdge()
+
+    fun remainingCooldownSeconds(): Long = healthTracker.remainingCooldownSeconds()
+
+    fun recordScreenSuccess() = healthTracker.recordSuccess()
+
+    fun recordScreenFallback(): Boolean = healthTracker.recordScreenFailure()
 
     @Volatile
     private var clockSkewSeconds: Double = 0.0
@@ -52,21 +132,24 @@ object EdgeTtsClient {
 
     private val okHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
-            .pingInterval(20, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            // 严禁设置 pingInterval：短连接单次合成仅需数秒，心跳回包会给僵尸 WebSocket 续命导致读超时永远不触发
             .build()
     }
 
     /** 在截屏跑 OCR 期间并行预热 Edge-TTS 域名 DNS/TLS 连接，缩短首句合成等待时间。 */
     suspend fun prewarmConnection() = withContext(Dispatchers.IO) {
+        if (!shouldUseEdgeNow()) return@withContext
         try {
-            val req = Request.Builder()
-                .url("https://api.msedgeservices.com/")
-                .head()
-                .build()
-            okHttpClient.newCall(req).execute().use { }
+            withTimeout(2_500L) {
+                val req = Request.Builder()
+                    .url("https://api.msedgeservices.com/")
+                    .head()
+                    .build()
+                okHttpClient.newCall(req).execute().use { }
+            }
         } catch (_: Exception) {
         }
     }
@@ -92,6 +175,7 @@ object EdgeTtsClient {
         voiceId = voiceId,
         speechRate = speechRate,
         requestBoundaries = false,
+        isFirstChunk = true,
     ).mp3Bytes
 
     suspend fun synthesizeWithTimings(
@@ -99,60 +183,59 @@ object EdgeTtsClient {
         voiceId: String,
         speechRate: Float,
         requestBoundaries: Boolean = true,
+        isFirstChunk: Boolean = false,
     ): SynthesisResult = withContext(Dispatchers.IO) {
         val cleaned = removeIncompatibleChars(text).trim()
         require(cleaned.isNotEmpty()) { "Text is empty after cleaning" }
 
         val rateStr = formatRatePercent(speechRate)
         val fullVoiceName = formatVoiceName(voiceId)
+        val budgets = if (isFirstChunk) FIRST_CHUNK_BUDGETS else BACKGROUND_CHUNK_BUDGETS
         var lastError: Throwable? = null
 
-        // 微软主端点遇到 429 限流或短暂抖动时，用全新 MUID / ConnectionId 退避重试，不再立刻跳去已停用的旧端点
-        val retryDelaysMs = longArrayOf(0L, 450L, 1100L)
-        for ((attempt, waitMs) in retryDelaysMs.withIndex()) {
-            if (waitMs > 0L) {
-                delay(waitMs)
+        for ((attempt, budget) in budgets.withIndex()) {
+            if (budget.delayBeforeMs > 0L) {
+                delay(budget.delayBeforeMs)
             }
+            val attemptStart = System.currentTimeMillis()
             try {
                 return@withContext synthesizeWithClockRetry(
-                    WSS_URL_PRIMARY,
-                    cleaned,
-                    fullVoiceName,
-                    rateStr,
-                    requestBoundaries,
+                    baseUrl = WSS_URL_PRIMARY,
+                    text = cleaned,
+                    fullVoiceName = fullVoiceName,
+                    rateStr = rateStr,
+                    requestBoundaries = requestBoundaries,
+                    firstAudioTimeoutMs = budget.firstAudioTimeoutMs,
+                    totalTimeoutMs = budget.totalTimeoutMs,
+                )
+            } catch (e: TimeoutCancellationException) {
+                val elapsed = System.currentTimeMillis() - attemptStart
+                lastError = TimeoutException("Edge-TTS total timeout after ${elapsed}ms (limit=${budget.totalTimeoutMs}ms)")
+                AppLogger.w(
+                    TAG,
+                    "Edge-TTS attempt ${attempt + 1}/${budgets.size} hit hard timeout (${elapsed}ms/${budget.totalTimeoutMs}ms, firstChunk=$isFirstChunk).",
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: EdgeHttpStatusException) {
                 lastError = e
-                if (e.code == 429 && attempt < retryDelaysMs.lastIndex) {
-                    AppLogger.w(TAG, "Edge-TTS HTTP 429 on attempt ${attempt + 1}, retrying primary endpoint after backoff...")
+                if (e.code == 429 && attempt < budgets.lastIndex) {
+                    AppLogger.w(TAG, "Edge-TTS HTTP 429 on attempt ${attempt + 1}, retrying with fresh MUID...")
                     continue
                 }
-                AppLogger.w(TAG, "Primary Edge-TTS endpoint failed (HTTP ${e.code})", e)
-                break
+                AppLogger.w(TAG, "Edge-TTS endpoint failed (HTTP ${e.code})", e)
+                if (e.code !in 500..599 && e.code != 429) {
+                    break
+                }
             } catch (e: Throwable) {
+                val elapsed = System.currentTimeMillis() - attemptStart
                 lastError = e
-                if (attempt < retryDelaysMs.lastIndex) {
-                    AppLogger.w(TAG, "Primary Edge-TTS attempt ${attempt + 1} failed, retrying...", e)
-                    continue
+                if (attempt < budgets.lastIndex) {
+                    AppLogger.w(TAG, "Edge-TTS attempt ${attempt + 1}/${budgets.size} failed in ${elapsed}ms (${e.message}), retrying fresh connection...")
+                } else {
+                    AppLogger.w(TAG, "Edge-TTS final attempt ${attempt + 1}/${budgets.size} failed in ${elapsed}ms (${e.message}).")
                 }
             }
-        }
-
-        // 兜底尝试旧端点一次
-        try {
-            return@withContext synthesizeWithClockRetry(
-                WSS_URL_LEGACY,
-                cleaned,
-                fullVoiceName,
-                rateStr,
-                requestBoundaries,
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            lastError = e
         }
 
         throw lastError ?: IllegalStateException("Edge-TTS synthesis failed")
@@ -164,13 +247,33 @@ object EdgeTtsClient {
         fullVoiceName: String,
         rateStr: String,
         requestBoundaries: Boolean,
+        firstAudioTimeoutMs: Long,
+        totalTimeoutMs: Long,
     ): SynthesisResult {
         return try {
-            executeWebSocketSynthesis(baseUrl, text, fullVoiceName, rateStr, requestBoundaries)
+            withTimeout(totalTimeoutMs) {
+                executeWebSocketSynthesis(
+                    baseUrl = baseUrl,
+                    text = text,
+                    fullVoiceName = fullVoiceName,
+                    rateStr = rateStr,
+                    requestBoundaries = requestBoundaries,
+                    firstAudioTimeoutMs = firstAudioTimeoutMs,
+                )
+            }
         } catch (e: EdgeHttpStatusException) {
             if (e.code == 403 && adjustClockSkewFromHeader(e.serverDate)) {
                 AppLogger.i(TAG, "Adjusted Edge-TTS clock skew to ${clockSkewSeconds.roundToInt()}s, retrying...")
-                executeWebSocketSynthesis(baseUrl, text, fullVoiceName, rateStr, requestBoundaries)
+                withTimeout(totalTimeoutMs) {
+                    executeWebSocketSynthesis(
+                        baseUrl = baseUrl,
+                        text = text,
+                        fullVoiceName = fullVoiceName,
+                        rateStr = rateStr,
+                        requestBoundaries = requestBoundaries,
+                        firstAudioTimeoutMs = firstAudioTimeoutMs,
+                    )
+                }
             } else {
                 throw e
             }
@@ -183,6 +286,7 @@ object EdgeTtsClient {
         fullVoiceName: String,
         rateStr: String,
         requestBoundaries: Boolean,
+        firstAudioTimeoutMs: Long,
     ): SynthesisResult = suspendCancellableCoroutine { cont ->
         val connectionId = uuidHex()
         val requestId = uuidHex()
@@ -208,11 +312,30 @@ object EdgeTtsClient {
         val audioBuffer = ByteArrayOutputStream(32 * 1024)
         val wordBoundaries = mutableListOf<WordTiming>()
         val sentenceBoundaries = mutableListOf<WordTiming>()
-        var finished = false
+        val finished = AtomicBoolean(false)
+        val receivedFirstAudio = AtomicBoolean(false)
         val boundaryFlag = if (requestBoundaries) "true" else "false"
+        var wsRef: WebSocket? = null
+
+        // 首包看门狗：如果在 firstAudioTimeoutMs 内完全没收到任何音频字节（典型“接通但假死”），立刻强制掐断连接
+        val firstAudioWatchdog = CoroutineScope(Dispatchers.IO).launch {
+            delay(firstAudioTimeoutMs)
+            if (!receivedFirstAudio.get() && finished.compareAndSet(false, true)) {
+                wsRef?.cancel()
+                if (cont.isActive) {
+                    cont.resumeWithException(
+                        TimeoutException("Edge-TTS stalled without first audio byte after ${firstAudioTimeoutMs}ms"),
+                    )
+                }
+            }
+        }
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (finished.get()) {
+                    webSocket.cancel()
+                    return
+                }
                 val ts = jsUtcDateString()
                 val configMsg = buildString {
                     append("X-Timestamp:").append(ts).append("\r\n")
@@ -244,13 +367,14 @@ object EdgeTtsClient {
             }
 
             override fun onMessage(webSocket: WebSocket, textMessage: String) {
-                if (finished) return
+                if (finished.get()) return
                 if (requestBoundaries && textMessage.contains("Path:audio.metadata")) {
                     parseMetadataFrame(textMessage, wordBoundaries, sentenceBoundaries)
                     return
                 }
                 if (textMessage.contains("Path:turn.end")) {
-                    finished = true
+                    if (!finished.compareAndSet(false, true)) return
+                    firstAudioWatchdog.cancel()
                     webSocket.close(1000, "done")
                     val bytes = audioBuffer.toByteArray()
                     if (cont.isActive) {
@@ -270,7 +394,7 @@ object EdgeTtsClient {
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (finished) return
+                if (finished.get()) return
                 val raw = bytes.toByteArray()
                 if (raw.size < 2) return
                 val headerLength = ((raw[0].toInt() and 0xFF) shl 8) or (raw[1].toInt() and 0xFF)
@@ -279,13 +403,16 @@ object EdgeTtsClient {
 
                 val headerText = String(raw, 2, headerLength, Charsets.UTF_8)
                 if (headerText.contains("Path:audio") && audioOffset < raw.size) {
+                    if (receivedFirstAudio.compareAndSet(false, true)) {
+                        firstAudioWatchdog.cancel()
+                    }
                     audioBuffer.write(raw, audioOffset, raw.size - audioOffset)
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (finished) return
-                finished = true
+                if (!finished.compareAndSet(false, true)) return
+                firstAudioWatchdog.cancel()
                 if (!cont.isActive) return
                 if (response != null) {
                     val serverDate = response.header("Date")
@@ -302,8 +429,8 @@ object EdgeTtsClient {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (finished) return
-                finished = true
+                if (!finished.compareAndSet(false, true)) return
+                firstAudioWatchdog.cancel()
                 if (!cont.isActive) return
                 val bytes = audioBuffer.toByteArray()
                 if (bytes.isNotEmpty()) {
@@ -321,8 +448,10 @@ object EdgeTtsClient {
         }
 
         val ws = okHttpClient.newWebSocket(request, listener)
+        wsRef = ws
         cont.invokeOnCancellation {
-            finished = true
+            finished.set(true)
+            firstAudioWatchdog.cancel()
             ws.cancel()
         }
     }

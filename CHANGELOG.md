@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [Android 0.3.8-paddle] - 2026-12-19
+
+### Fixed & Improved
+- **彻底解决微软 Edge-TTS 偶发“僵尸连接”干等数十秒不发声问题**：
+  - [EdgeTtsClient.kt](android/app/src/main/java/com/liweimin/ttsreader/core/EdgeTtsClient.kt) 移除会给僵尸 WebSocket 续命的 `pingInterval(20s)` 心跳与已废弃旧端点 `speech.platform.bing.com`；
+  - 每次合成增加严格的**首包音频看门狗超时 + 协程总硬超时**（首片 `2.6s` 无首包 / `3.6s` 总硬超时 → 换全新连接抢救重试 1 次，总上限约 `~6s`；后台大片 `3.5s / 8s`），超时立刻强制掐断并无缝降级本地离线语音；
+  - 新增 `EdgeHealthTracker` 熔断冷却：单屏降级本地后，下一屏截屏自动恢复试探微软语音；若**连续 2 屏**均超时/失败，自动静默冷却 **2 分钟**直走本地，冷却到期自动探回微软。
+- **串行排队合成 + 等待期点句秒响应**：
+  - [TtsPlaybackService.kt](android/app/src/main/java/com/liweimin/ttsreader/service/TtsPlaybackService.kt) 给 `DynamicPlaylist` 增加 `synthesisMutex` 严格串行化在线合成，同一时刻最多 1 条微软连接（前半屏刚开口播的同时后台自动接力预合成后半屏），从源头消除 0.3s 内双线并发触发的静默限流；
+  - 本屏任意分片降级本地后，剩余分片直接走本地不反复白等；等待合成期间点击其他短句立即打断旧等待直奔目标句。
+
 ## [0.7.1] - 2026-12-17
 
 ### Fixed & Improved
