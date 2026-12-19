@@ -66,6 +66,13 @@
 - 日志位置：`%LOCALAPPDATA%\tts-reader\logs\app.log`（滚动保留 `app.log` + `app.log.1`）
 - 历史调研归档：`doc/archive/`（早期 `v0.3.x` 优化记录，**请勿将其中的旧结构当作当前现状**）
 
+## 6. 已知待观察项与后续候选优化（按需处理）
+> 当前 `v0.7.1` 在网络正常时体验稳定（单线程串行合成、无双线并发限流、无心跳续命死锁），以下项为对照 Android `v0.3.8-paddle` 排查出的边缘隐患，先记录备忘，后续若在实际使用中频繁遇到微软语音卡顿再按需优化：
+- **Edge-TTS 超时收敛与熔断降级（`src/tts_reader/speaker.py`）**：
+  1. **缩短最坏等待上限并增加总硬超时**：目前 `_async_edge_synthesize` 串行尝试 3 轮（`primary` → `primary-retry` → 已废弃旧域名 `legacy: speech.platform.bing.com`），单次仅设 `connect_timeout=6s / receive_timeout=12s` 而无 `asyncio.wait_for` 整片硬超时及首包音频超时，微软抽风时最坏仍需等待 `25~36s` 才切回 SAPI5；建议移除 `legacy` 旧端点（顺带消除快速打断重读时并发修改全局 `_edge_constants.WSS_URL` 的竞态），改为「首包/整片总硬超时 + 主端点全新连接重试 1 次（总上限压至约 `6s`）」。
+  2. **同段连坐降级**：长文本分多片朗读时，若当前请求已有任意分片因微软超时切到本地 SAPI5，同一次朗读的剩余分片应直接走本地，避免每片重复白等超时。
+  3. **跨次 2 分钟冷却熔断**：参照 Android `EdgeHealthTracker`，单次降级后下一次触发自动探回微软；若**连续 2 次**触发均超时/失败，则自动静默冷却 **2 分钟**直走本地 SAPI5，冷却到期后自动试探恢复微软语音。
+
 ---
 
 # 二、Android 客户端交接说明（v0.3.8-paddle）
