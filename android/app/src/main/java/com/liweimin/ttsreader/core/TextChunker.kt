@@ -65,6 +65,15 @@ object TextChunker {
             }
 
             val splitEnd = findBestSplitIndex(text, index, target, maxLen, isFirst, trailingTrim)
+            // 防孤儿尾巴：若切完后仅剩极短尾巴（< 24 字）且整片未明显超长，直接并入当前片避免多发一次微软连接与多一次切段顿挫
+            if (trailingTrim - splitEnd < 24 && remaining <= (target * 1.55).toInt()) {
+                var pieceEnd = trailingTrim
+                while (pieceEnd > index && text[pieceEnd - 1].isWhitespace()) pieceEnd--
+                if (pieceEnd > index) {
+                    chunks.add(TextChunk(text.substring(index, pieceEnd), index, pieceEnd))
+                }
+                break
+            }
             var pieceEnd = splitEnd
             while (pieceEnd > index && text[pieceEnd - 1].isWhitespace()) pieceEnd--
             if (pieceEnd > index) {

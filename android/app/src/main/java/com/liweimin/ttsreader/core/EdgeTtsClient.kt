@@ -33,20 +33,19 @@ import kotlin.math.roundToInt
 
 /**
  * 微软 Edge 神经网络语音健康与熔断追踪器：
- * - 平时默认优先走微软在线语音；
- * - 连续 [failureThreshold] 屏均超时/失败时进入 [cooldownMs]（默认 2 分钟）冷却期，冷却期内新截屏直接秒走本地语音；
- * - 冷却到期后下一次截屏自动恢复试探微软语音；任意一次成功立即清空连续失败计数。
+ * - 默认 [cooldownMs] = 0L（不锁死多屏冷却），单屏超时降级本地后，下一屏立即重新优先尝试微软自然语音；
+ * - 若显式配置正数 [cooldownMs]，则连续 [failureThreshold] 屏失败后进入冷却期，到期自动恢复试探。
  */
 internal class EdgeHealthTracker(
     private val failureThreshold: Int = 2,
-    private val cooldownMs: Long = 2 * 60_000L,
+    private val cooldownMs: Long = 0L,
 ) {
     private var consecutiveFailures: Int = 0
     private var cooldownUntilMs: Long = 0L
 
     @Synchronized
     fun shouldUseEdge(nowMs: Long = System.currentTimeMillis()): Boolean {
-        if (cooldownUntilMs <= 0L) return true
+        if (cooldownMs <= 0L || cooldownUntilMs <= 0L) return true
         if (nowMs >= cooldownUntilMs) {
             cooldownUntilMs = 0L
             return true
@@ -56,7 +55,7 @@ internal class EdgeHealthTracker(
 
     @Synchronized
     fun remainingCooldownSeconds(nowMs: Long = System.currentTimeMillis()): Long {
-        if (cooldownUntilMs <= nowMs) return 0L
+        if (cooldownMs <= 0L || cooldownUntilMs <= nowMs) return 0L
         return ((cooldownUntilMs - nowMs) + 999L) / 1000L
     }
 
@@ -69,6 +68,7 @@ internal class EdgeHealthTracker(
     /** 返回 true 表示本次失败已触发冷却期。 */
     @Synchronized
     fun recordScreenFailure(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (cooldownMs <= 0L) return false
         consecutiveFailures++
         if (consecutiveFailures >= failureThreshold) {
             cooldownUntilMs = nowMs + cooldownMs
@@ -82,8 +82,9 @@ internal class EdgeHealthTracker(
  * 微软 Edge 神经网络语音 WebSocket 客户端（纯 Kotlin 实现，协议与最新版 edge-tts 完全一致）：
  * - 仅使用现行主端点 api.msedgeservices.com（已移除废弃旧端点，避免额外超时拖延）；
  * - 移除 pingInterval(20s) 防止僵尸 WebSocket 被心跳无限续命；
- * - 每次合成均有严格「首包音频超时 + 协程总硬超时」，首片单次 3.5s 失败后立即换全新连接抢救 1 次（总上限约 6.5s），
- *   超时立刻抛错供上层秒切本地离线语音，彻底告别干等数十秒。
+ * - 每次合成均有严格「首包音频超时 + 协程总硬超时」，首片第 1 次 3.2s 无首包（兼容晚高峰波动）失败后
+ *   立即换全新连接抢救 1 次（2.8s），总首包等待上限约 6.15s，超时立刻抛错供本屏秒切本地离线语音，
+ *   下一屏自动重新优先使用微软语音（不锁定长冷却）。
  */
 object EdgeTtsClient {
 
@@ -103,19 +104,20 @@ object EdgeTtsClient {
         val totalTimeoutMs: Long,
     )
 
-    // 首片快响预算：第 1 次 2.6s 无首包 / 3.6s 总硬超时 → 换全新连接抢救 1 次（2.4s / 3.0s），总计最坏 ~6.6s（首包假死约 ~5.2s）
+    // 首片预算（结合晚高峰真机日志调优）：第 1 次 3.2s 无首包 / 4.5s 总硬超时 → 换全新连接抢救 1 次（2.8s / 3.8s），首包假死总上限 ~6.15s
     private val FIRST_CHUNK_BUDGETS = listOf(
-        AttemptBudget(delayBeforeMs = 0L, firstAudioTimeoutMs = 2_600L, totalTimeoutMs = 3_600L),
-        AttemptBudget(delayBeforeMs = 180L, firstAudioTimeoutMs = 2_400L, totalTimeoutMs = 3_000L),
+        AttemptBudget(delayBeforeMs = 0L, firstAudioTimeoutMs = 3_200L, totalTimeoutMs = 4_500L),
+        AttemptBudget(delayBeforeMs = 150L, firstAudioTimeoutMs = 2_800L, totalTimeoutMs = 3_800L),
     )
 
     // 后台后半屏大片预算（此时首片正在朗读，无需焦虑，但同样严禁无限挂死）
     private val BACKGROUND_CHUNK_BUDGETS = listOf(
-        AttemptBudget(delayBeforeMs = 0L, firstAudioTimeoutMs = 3_500L, totalTimeoutMs = 8_000L),
-        AttemptBudget(delayBeforeMs = 250L, firstAudioTimeoutMs = 3_000L, totalTimeoutMs = 7_000L),
+        AttemptBudget(delayBeforeMs = 0L, firstAudioTimeoutMs = 4_000L, totalTimeoutMs = 9_000L),
+        AttemptBudget(delayBeforeMs = 250L, firstAudioTimeoutMs = 3_500L, totalTimeoutMs = 8_000L),
     )
 
-    internal val healthTracker = EdgeHealthTracker()
+    // 取消跨屏长冷却：单屏超时降级本地后，下一屏立即重新优先尝试微软自然语音
+    internal val healthTracker = EdgeHealthTracker(failureThreshold = 2, cooldownMs = 0L)
 
     fun shouldUseEdgeNow(): Boolean = healthTracker.shouldUseEdge()
 

@@ -59,11 +59,20 @@ class AudioPlaybackManager(private val context: Context) {
     @Volatile
     private var paused: Boolean = false
 
+    private class LocalClauseBatch(
+        val utteranceToClauseIndex: Map<String, Int>,
+        val lastUtteranceId: String,
+        val onClauseStarted: (Int) -> Unit,
+        val done: CompletableDeferred<LocalTtsResult>,
+        var startedAny: Boolean = false,
+    )
+
     private var localTts: TextToSpeech? = null
     private val localTtsReady = CompletableDeferred<Boolean>()
     private val ttsListeners = mutableMapOf<String, CompletableDeferred<LocalTtsResult>>()
     private val ttsRangeListeners = mutableMapOf<String, (Int, Int) -> Unit>()
     private var activeLocalUtteranceId: String? = null
+    private var activeLocalBatch: LocalClauseBatch? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeCueRunnable: Runnable? = null
@@ -86,7 +95,22 @@ class AudioPlaybackManager(private val context: Context) {
                     localTts?.language = Locale.CHINA
                     localTts?.setAudioAttributes(buildAudioAttributes())
                     localTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {}
+                        override fun onStart(utteranceId: String?) {
+                            if (utteranceId == null) return
+                            val pair = synchronized(ttsListeners) {
+                                val batch = activeLocalBatch ?: return@synchronized null
+                                val idx = batch.utteranceToClauseIndex[utteranceId] ?: return@synchronized null
+                                batch.startedAny = true
+                                batch.onClauseStarted to idx
+                            }
+                            if (pair != null) {
+                                try {
+                                    pair.first(pair.second)
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+
                         override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
                             val cb = utteranceId?.let { id ->
                                 synchronized(ttsListeners) { ttsRangeListeners[id] }
@@ -96,6 +120,19 @@ class AudioPlaybackManager(private val context: Context) {
 
                         override fun onDone(utteranceId: String?) {
                             utteranceId?.let { id ->
+                                val batchDone = synchronized(ttsListeners) {
+                                    val batch = activeLocalBatch
+                                    if (batch != null && id == batch.lastUtteranceId) {
+                                        activeLocalBatch = null
+                                        batch.done
+                                    } else {
+                                        null
+                                    }
+                                }
+                                if (batchDone != null) {
+                                    batchDone.complete(LocalTtsResult.COMPLETED)
+                                    return
+                                }
                                 synchronized(ttsListeners) {
                                     if (activeLocalUtteranceId == id) activeLocalUtteranceId = null
                                     ttsRangeListeners.remove(id)
@@ -106,23 +143,11 @@ class AudioPlaybackManager(private val context: Context) {
 
                         @Deprecated("Deprecated in Java")
                         override fun onError(utteranceId: String?) {
-                            utteranceId?.let { id ->
-                                synchronized(ttsListeners) {
-                                    if (activeLocalUtteranceId == id) activeLocalUtteranceId = null
-                                    ttsRangeListeners.remove(id)
-                                    ttsListeners.remove(id)
-                                }?.completeExceptionally(IllegalStateException("本地语音合成出错"))
-                            }
+                            handleLocalUtteranceError(utteranceId, "本地语音合成出错")
                         }
 
                         override fun onError(utteranceId: String?, errorCode: Int) {
-                            utteranceId?.let { id ->
-                                synchronized(ttsListeners) {
-                                    if (activeLocalUtteranceId == id) activeLocalUtteranceId = null
-                                    ttsRangeListeners.remove(id)
-                                    ttsListeners.remove(id)
-                                }?.completeExceptionally(IllegalStateException("本地语音合成失败 (code=$errorCode)"))
-                            }
+                            handleLocalUtteranceError(utteranceId, "本地语音合成失败 (code=$errorCode)")
                         }
                     })
                     AppLogger.i(TAG, "Local Android TextToSpeech ready for offline fallback.")
@@ -379,17 +404,26 @@ class AudioPlaybackManager(private val context: Context) {
 
     /** 中断当前本地 TTS 发声以便暂停或跳句。 */
     fun interruptLocalTts(): Boolean {
+        val batchToCancel: LocalClauseBatch?
         val deferred = synchronized(ttsListeners) {
-            val id = activeLocalUtteranceId ?: return false
+            batchToCancel = activeLocalBatch
+            activeLocalBatch = null
+            val id = activeLocalUtteranceId
             activeLocalUtteranceId = null
-            ttsRangeListeners.remove(id)
-            ttsListeners.remove(id)
-        } ?: return false
+            if (id != null) {
+                ttsRangeListeners.remove(id)
+                ttsListeners.remove(id)
+            } else {
+                null
+            }
+        }
+        if (batchToCancel == null && deferred == null) return false
         try {
             localTts?.stop()
         } catch (_: Exception) {
         }
-        deferred.complete(LocalTtsResult.INTERRUPTED)
+        batchToCancel?.done?.complete(LocalTtsResult.INTERRUPTED)
+        deferred?.complete(LocalTtsResult.INTERRUPTED)
         return true
     }
 
@@ -403,12 +437,16 @@ class AudioPlaybackManager(private val context: Context) {
             localTts?.stop()
         } catch (_: Exception) {
         }
-        synchronized(ttsListeners) {
+        val batchToCancel = synchronized(ttsListeners) {
+            val b = activeLocalBatch
+            activeLocalBatch = null
             activeLocalUtteranceId = null
             ttsListeners.values.forEach { it.cancel() }
             ttsListeners.clear()
             ttsRangeListeners.clear()
+            b
         }
+        batchToCancel?.done?.cancel()
         clearCueState()
     }
 
@@ -675,6 +713,136 @@ class AudioPlaybackManager(private val context: Context) {
             activeCueCallback = null
             activeAuditionFinishedCallback = null
             activeSingleAuditionCue = null
+        }
+    }
+
+    private fun handleLocalUtteranceError(utteranceId: String?, errorMessage: String) {
+        if (utteranceId == null) return
+        val batchOutcome: Pair<CompletableDeferred<LocalTtsResult>, Boolean>? = synchronized(ttsListeners) {
+            val batch = activeLocalBatch
+            if (batch != null && utteranceId in batch.utteranceToClauseIndex) {
+                if (utteranceId == batch.lastUtteranceId) {
+                    activeLocalBatch = null
+                    batch.done to batch.startedAny
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        }
+        if (batchOutcome != null) {
+            if (batchOutcome.second) {
+                batchOutcome.first.complete(LocalTtsResult.COMPLETED)
+            } else {
+                batchOutcome.first.completeExceptionally(IllegalStateException(errorMessage))
+            }
+            return
+        }
+        synchronized(ttsListeners) {
+            if (activeLocalUtteranceId == utteranceId) activeLocalUtteranceId = null
+            ttsRangeListeners.remove(utteranceId)
+            ttsListeners.remove(utteranceId)
+        }?.completeExceptionally(IllegalStateException(errorMessage))
+    }
+
+    /**
+     * 本地自带语音按短句入队连播（QUEUE_ADD + onStart 精准同步高亮）：
+     * - 彻底告别国产手机 TTS 不回调 onRangeStart 时盲猜 235ms/字导致的高亮越拖越偏问题；
+     * - 每开始朗读下一句时由系统引擎实时触发 onStart，高亮与真实人声严丝合缝，且暂停/跳句可精确落位。
+     */
+    suspend fun speakLocalClausesQueued(
+        clauseTexts: List<String>,
+        speechRate: Float,
+        volume: Float,
+        onClauseStarted: (relativeIndex: Int) -> Unit,
+    ): LocalTtsResult {
+        val queuedItems = clauseTexts.mapIndexedNotNull { idx, raw ->
+            val trimmed = raw.trim()
+            if (trimmed.any { it.isLetterOrDigit() }) idx to trimmed else null
+        }
+        if (queuedItems.isEmpty()) return LocalTtsResult.COMPLETED
+
+        val ready = withTimeoutOrNull(4_000L) { localTtsReady.await() } ?: false
+        val tts = localTts
+        if (!ready || tts == null) {
+            AppLogger.e(TAG, "Local Android TTS is unavailable.")
+            throw IllegalStateException("手机未安装可用的本地离线语音引擎")
+        }
+
+        val batchId = UUID.randomUUID().toString()
+        val idToClauseIdx = LinkedHashMap<String, Int>(queuedItems.size)
+        val queuePairs = ArrayList<Pair<String, String>>(queuedItems.size)
+        for ((relIdx, text) in queuedItems) {
+            val uttId = "${batchId}_$relIdx"
+            idToClauseIdx[uttId] = relIdx
+            queuePairs.add(uttId to text)
+        }
+        val lastUtteranceId = queuePairs.last().first
+        val done = CompletableDeferred<LocalTtsResult>()
+        val batch = LocalClauseBatch(
+            utteranceToClauseIndex = idToClauseIdx,
+            lastUtteranceId = lastUtteranceId,
+            onClauseStarted = onClauseStarted,
+            done = done,
+        )
+
+        synchronized(ttsListeners) {
+            activeLocalBatch?.done?.complete(LocalTtsResult.INTERRUPTED)
+            activeLocalBatch = batch
+        }
+
+        val params = Bundle().apply {
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.coerceIn(0.05f, 1.0f))
+        }
+        tts.setSpeechRate(speechRate.coerceIn(0.6f, 2.0f))
+
+        for ((i, pair) in queuePairs.withIndex()) {
+            val (uttId, text) = pair
+            val mode = if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            val status = tts.speak(text, mode, params, uttId)
+            if (status != TextToSpeech.SUCCESS) {
+                synchronized(ttsListeners) {
+                    if (activeLocalBatch === batch) activeLocalBatch = null
+                }
+                try {
+                    tts.stop()
+                } catch (_: Exception) {
+                }
+                AppLogger.e(TAG, "Local Android TTS queued speak() returned error code=$status at clause #$i")
+                throw IllegalStateException("本地语音引擎启动失败，请检查系统文字转语音设置")
+            }
+        }
+
+        val totalChars = queuedItems.sumOf { it.second.length }.coerceAtLeast(1)
+        val timeoutMs = ((totalChars * 520L) / speechRate.coerceAtLeast(0.6f)).toLong().coerceIn(15_000L, 120_000L)
+        return try {
+            val result = withTimeoutOrNull(timeoutMs) {
+                done.await()
+            }
+            if (result == null) {
+                try {
+                    tts.stop()
+                } catch (_: Exception) {
+                }
+                throw IllegalStateException("本地语音播放超时未响应")
+            }
+            result
+        } finally {
+            val wasStillActive = synchronized(ttsListeners) {
+                if (activeLocalBatch === batch) {
+                    activeLocalBatch = null
+                    true
+                } else {
+                    false
+                }
+            }
+            if (wasStillActive && !done.isCompleted) {
+                try {
+                    tts.stop()
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 

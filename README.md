@@ -23,7 +23,7 @@ tts/
 
 ---
 
-## Android 原生极简版（`v0.3.8-paddle`）
+## Android 原生极简版（`v0.3.9-paddle`）
 
 面向手机阅读场景（尤其是小米 HyperOS / MIUI）打造的轻量单功能版本，详细说明与构建方式见 [`android/README.md`](android/README.md)。
 

@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [Android 0.3.9-paddle] - 2026-12-20
+
+### Fixed & Improved
+- **晚高峰微软语音稳态调优 + 取消 2 分钟长冷却锁死**：
+  - [EdgeTtsClient.kt](android/app/src/main/java/com/liweimin/ttsreader/core/EdgeTtsClient.kt) 结合真机晚高峰日志，将首片第 1 次首包等待从 `2.6s` 放宽至 `3.2s`（失败换全新连接重试 `2.8s`，总首包上限仍控制在 `~6.15s`），后台大片首包放宽至 `4.0s / 3.5s`，大幅减少晚高峰误杀正常微软连接；
+  - 默认取消跨屏 2 分钟冷却锁死（`cooldownMs = 0L`）：单屏超时降级本地后，下一屏立即重新优先使用微软自然语音，避免被迫连续多屏听本地机器音。
+- **首段 `110 字` 内不再多劈“20 字小尾巴”**：
+  - [TtsPlaybackService.kt](android/app/src/main/java/com/liweimin/ttsreader/service/TtsPlaybackService.kt) 与 [TextChunker.kt](android/app/src/main/java/com/liweimin/ttsreader/core/TextChunker.kt) 将 Stage 1 首片目标调优至 `82`（`maxLen = 110`）并增加 `< 24` 字防孤儿尾巴合并，解决真机 `71~94 字` 高频拆出第 3 片的问题，一屏稳稳只连 2 次微软（真机连续 25 屏 100% 微软人声零降级）。
+- **本地自带语音改为按短句入队连播 + 真实 `onStart` 精准高亮**：
+  - [AudioPlaybackManager.kt](android/app/src/main/java/com/liweimin/ttsreader/core/AudioPlaybackManager.kt) 新增 `speakLocalClausesQueued`（`QUEUE_FLUSH` + `QUEUE_ADD` + `UtteranceProgressListener.onStart`），[TtsPlaybackService.kt](android/app/src/main/java/com/liweimin/ttsreader/service/TtsPlaybackService.kt) 移除盲猜 `235ms/字` 定时器，彻底解决手机自带 TTS 高亮跟不上语速、越拖越偏的问题。
+
 ## [Android 0.3.8-paddle] - 2026-12-19
 
 ### Fixed & Improved

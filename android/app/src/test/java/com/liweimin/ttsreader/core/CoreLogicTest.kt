@@ -326,4 +326,35 @@ class CoreLogicTest {
         tracker.recordSuccess()
         assertTrue(tracker.shouldUseEdge(t0 + 206_000L))
     }
+
+    @Test
+    fun edgeTtsClientDefaultTrackerNeverLocksOutNextScreen() {
+        // 默认策略不锁死多屏冷却：即使连续多屏超时降级，下一屏也立刻重新优先尝试微软自然语音
+        assertFalse(EdgeTtsClient.recordScreenFallback())
+        assertFalse(EdgeTtsClient.recordScreenFallback())
+        assertFalse(EdgeTtsClient.recordScreenFallback())
+        assertTrue(EdgeTtsClient.shouldUseEdgeNow())
+        assertEquals(0L, EdgeTtsClient.remainingCooldownSeconds())
+        EdgeTtsClient.recordScreenSuccess()
+    }
+
+    @Test
+    fun textChunkerKeepsStage1UpTo110CharsInSingleChunkAndAvoidsTinyOrphanTail() {
+        // 72~87 字 Stage1 正文（真机日志高频区间）应保持单片，绝不再劈出 20 字小尾巴
+        val stage1_76 = "今天晚上九点多的时候，我在手机上连续测试了二十多屏的截屏朗读功能，发现只要超过七十字就会多拆出一个二十字的小尾巴，现在应该合并成完整的一片来读。"
+        assertTrue(stage1_76.length in 71..110)
+        val stage1Chunks = TextChunker.splitWithOffsets(stage1_76, firstChunkTarget = 82, nextChunkTarget = 300)
+        assertEquals(1, stage1Chunks.size)
+        assertEquals(stage1_76, stage1Chunks.first().text)
+
+        // 略超 maxLen(110) 但只剩 <24 字极短尾巴时也应合并防孤儿片
+        val stage1_118 =
+            "今天晚上九点多的时候，我在手机上连续测试了二十多屏的截屏朗读功能，整体体验已经非常稳定顺手。" +
+                "系统首段离线识字只需要零点四秒左右就能马上开口播报，哪怕遇到晚高峰微软网络波动也能在六秒内及时兜底切换。" +
+                "最后这十四个字尾巴不应单拆。"
+        assertTrue("expected 111..126 chars, got ${stage1_118.length}", stage1_118.length in 111..126)
+        val mergedTailChunks = TextChunker.splitWithOffsets(stage1_118, firstChunkTarget = 82, nextChunkTarget = 300)
+        assertEquals(1, mergedTailChunks.size)
+        assertEquals(stage1_118, mergedTailChunks.first().text)
+    }
 }

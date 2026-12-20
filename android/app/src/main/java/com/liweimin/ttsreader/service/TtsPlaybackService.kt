@@ -383,9 +383,10 @@ class TtsPlaybackService : Service() {
                         }
                     }
 
-                    // 第 1 段采用超短 52 字首片抢跑；第 2 段采用完整大段减少网络请求次数
+                    // 第 1 段采用精简整片抢跑（110 字内不拆小尾巴，避免 71~95 字多劈出 20 字孤儿片多连微软与多一次切段音乐微顿）；
+                    // 第 2 段采用完整大段减少网络请求次数
                     val chunks = if (isStage1) {
-                        TextChunker.splitWithOffsets(processed, firstChunkTarget = 52, nextChunkTarget = 300)
+                        TextChunker.splitWithOffsets(processed, firstChunkTarget = 82, nextChunkTarget = 300)
                     } else {
                         TextChunker.splitWithOffsets(processed, firstChunkTarget = 300, nextChunkTarget = 300)
                     }
@@ -1202,72 +1203,28 @@ class TtsPlaybackService : Service() {
             }
             if (!isGenActive(gen)) return AudioPlaybackManager.Mp3PlayResult.COMPLETED
 
-            val sliceStart = clauses[clauseIdx].startInChunk.coerceIn(0, chunkText.length)
-            val subText = chunkText.substring(sliceStart)
-            if (subText.isBlank()) return AudioPlaybackManager.Mp3PlayResult.COMPLETED
-
-            val remainingClauses = clauses.subList(clauseIdx, clauses.size).map { c ->
-                c.copy(
-                    startInChunk = (c.startInChunk - sliceStart).coerceAtLeast(0),
-                    endInChunk = (c.endInChunk - sliceStart).coerceAtLeast(0),
-                )
-            }
-
+            val remainingClauses = clauses.subList(clauseIdx, clauses.size)
             val currentRelativeIdx = AtomicInteger(0)
             currentActiveClauseIndex = globalStartIndex + clauseIdx
             PlaybackStateStore.updateHighlightBoxes(remainingClauses.first().boxes)
-            val receivedRangeCallback = AtomicBoolean(false)
 
-            val fallbackTimerJob = if (remainingClauses.size > 1) {
-                serviceScope.launch(Dispatchers.Default) {
-                    val estimatedTotalMs = ((subText.length * 235L) / latestSettings.speechRate.coerceAtLeast(0.6f))
-                        .toLong()
-                        .coerceAtLeast(900L)
-                    val cues = ReadHighlightAligner.buildTimedCues(
-                        chunkText = subText,
-                        clauses = remainingClauses,
-                        wordBoundaries = emptyList(),
-                        audioDurationMs = estimatedTotalMs,
-                    )
-                    delay(650L)
-                    if (receivedRangeCallback.get() || pausedFlow.value || !isGenActive(gen)) return@launch
-                    var elapsed = 650L
-                    for (i in 1 until cues.size) {
-                        if (receivedRangeCallback.get() || pausedFlow.value || !isGenActive(gen)) break
-                        val wait = (cues[i].startMs - elapsed).coerceAtLeast(0L)
-                        if (wait > 0L) delay(wait)
-                        elapsed = maxOf(elapsed, cues[i].startMs)
-                        if (!receivedRangeCallback.get() && !pausedFlow.value && isGenActive(gen)) {
-                            currentRelativeIdx.set(i)
-                            currentActiveClauseIndex = globalStartIndex + clauseIdx + i
-                            PlaybackStateStore.updateHighlightBoxes(cues[i].boxes)
-                        }
+            AppLogger.i(
+                TAG,
+                "Local TTS queued ${remainingClauses.size} clauses (from global #${globalStartIndex + clauseIdx}) for exact onStart highlight sync.",
+            )
+
+            val result = audioPlayer.speakLocalClausesQueued(
+                clauseTexts = remainingClauses.map { it.text },
+                speechRate = latestSettings.speechRate,
+                volume = latestSettings.speechVolume,
+                onClauseStarted = { relIdx ->
+                    if (!pausedFlow.value && isGenActive(gen) && relIdx in remainingClauses.indices) {
+                        currentRelativeIdx.set(relIdx)
+                        currentActiveClauseIndex = globalStartIndex + clauseIdx + relIdx
+                        PlaybackStateStore.updateHighlightBoxes(remainingClauses[relIdx].boxes)
                     }
-                }
-            } else {
-                null
-            }
-
-            val result = try {
-                audioPlayer.speakLocalFallback(
-                    text = subText,
-                    speechRate = latestSettings.speechRate,
-                    volume = latestSettings.speechVolume,
-                    onRangeStart = { start, _ ->
-                        receivedRangeCallback.set(true)
-                        if (!pausedFlow.value && isGenActive(gen)) {
-                            val idx = remainingClauses.indexOfFirst { start in it.startInChunk until it.endInChunk }
-                                .takeIf { it >= 0 }
-                                ?: remainingClauses.indexOfLast { it.startInChunk <= start }.coerceAtLeast(0)
-                            currentRelativeIdx.set(idx)
-                            currentActiveClauseIndex = globalStartIndex + clauseIdx + idx
-                            PlaybackStateStore.updateHighlightBoxes(remainingClauses[idx].boxes)
-                        }
-                    },
-                )
-            } finally {
-                fallbackTimerJob?.cancel()
-            }
+                },
+            )
 
             if (result == AudioPlaybackManager.LocalTtsResult.COMPLETED) {
                 return AudioPlaybackManager.Mp3PlayResult.COMPLETED
