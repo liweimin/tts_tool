@@ -92,7 +92,7 @@ class TkUiHost:
             except Exception:
                 LOGGER.exception("Unhandled error in TkUiHost UI task.")
         if self._root is not None and not self._stopping:
-            root.after(20, self._drain_queue)
+            root.after(10, self._drain_queue)
 
     def _run(self) -> None:
         root: tk.Tk | None = None
@@ -102,7 +102,7 @@ class TkUiHost:
             self._root = root
             self._ready.set()
 
-            root.after(20, self._drain_queue)
+            root.after(10, self._drain_queue)
             root.mainloop()
         except Exception:
             LOGGER.exception("TkUiHost loop exited with error.")

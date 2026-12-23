@@ -55,7 +55,7 @@ gradle testDebugUnitTest assembleRelease -PabiFilter=arm64 --no-daemon
 
 ---
 
-## Windows 桌面版（`v0.8.0`）
+## Windows 桌面版（`v0.8.1`）
 
 Win10 / Win11 轻量常驻托盘工具，单文件离线部署（UPX 发布包约 `58 MB`），支持全局热键极速朗读与截屏高亮跟读。
 

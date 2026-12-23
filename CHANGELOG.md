@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-23
+
+### Improved
+- **取消截屏松手时的系统提示音**：移除 [overlay.py](src/tts_reader/overlay.py) 中的 `MessageBeep(0)`，框选松手后全程静音直接进入高亮跟读。
+- **小幅降低 `Alt+R` 截屏呼出延迟**：跳过 `ImageGrab` 已为 `RGB` 时的多余整图拷贝，并将 [ui_host.py](src/tts_reader/ui_host.py) 队列唤醒间隔从 `20ms` 缩至 `10ms`。
+
 ## [0.8.0] - 2026-12-23
 
 ### Added & Improved

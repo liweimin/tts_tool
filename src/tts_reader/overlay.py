@@ -234,11 +234,6 @@ class ScreenshotOverlay:
             if self._finished:
                 return
             self._finished = True
-        if image is not None:
-            try:
-                ctypes.windll.user32.MessageBeep(0)
-            except Exception:
-                pass
 
         threading.Thread(target=self._on_capture, args=(image,), daemon=True).start()
 
@@ -336,7 +331,8 @@ class HighlightReadingOverlay:
 
     def _capture_and_open(self) -> None:
         try:
-            full_img = ImageGrab.grab(all_screens=True).convert("RGB")
+            grabbed = ImageGrab.grab(all_screens=True)
+            full_img = grabbed if grabbed.mode == "RGB" else grabbed.convert("RGB")
         except Exception:
             LOGGER.exception("Failed to grab full screen image for highlight overlay.")
             self._on_cancel_selection()
@@ -472,11 +468,6 @@ class HighlightReadingOverlay:
             ),
             cropped=cropped,
         )
-
-        try:
-            ctypes.windll.user32.MessageBeep(0)
-        except Exception:
-            pass
 
         threading.Thread(
             target=self._on_crop_confirmed,
