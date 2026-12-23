@@ -15,6 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
+from .highlight_aligner import OcrDocument, TextBox
+
 
 @dataclass(frozen=True)
 class OcrLine:
@@ -22,6 +24,7 @@ class OcrLine:
     v_bounds: tuple[int, int] | None = None
     h_bounds: tuple[int, int] | None = None
     ink_density: float | None = None
+    char_boxes: list[TextBox] | None = None
 
 
 @dataclass(frozen=True)
@@ -544,38 +547,213 @@ def _should_start_new_paragraph(
     return break_score >= _BREAK_SCORE_THRESHOLD
 
 
-def join_ocr_lines(lines: list[OcrLine]) -> str:
-    """Reassemble OCR lines into natural paragraphs with noise stripped."""
+def clean_single_line_with_boxes(
+    raw: str,
+    raw_boxes: list[TextBox] | None = None,
+) -> tuple[str, list[TextBox | None]]:
+    """Clean one OCR line while keeping 1:1 per-character screen TextBox alignment."""
+    if not raw or not raw.strip():
+        return "", []
+
+    if raw_boxes is None or len(raw_boxes) != len(raw):
+        cleaned = clean_single_line(raw)
+        if not cleaned:
+            return "", []
+        if raw_boxes:
+            # Fallback: proportionally distribute across the union box of the line
+            line_box = raw_boxes[0]
+            for b in raw_boxes[1:]:
+                line_box = line_box.union(b)
+            span_w = max(1.0, line_box.width)
+            n = len(cleaned)
+            return cleaned, [
+                TextBox(
+                    line_box.left + span_w * (i / n),
+                    line_box.top,
+                    line_box.left + span_w * ((i + 1) / n),
+                    line_box.bottom,
+                )
+                for i in range(n)
+            ]
+        return cleaned, [None] * len(cleaned)
+
+    # Track paired (char, box) list through every normalization pass
+    items: list[tuple[str, TextBox | None]] = [(raw[i], raw_boxes[i]) for i in range(len(raw))]
+
+    def _trim_items(seq: list[tuple[str, TextBox | None]]) -> list[tuple[str, TextBox | None]]:
+        lo = 0
+        hi = len(seq)
+        while lo < hi and seq[lo][0].isspace():
+            lo += 1
+        while hi > lo and seq[hi - 1][0].isspace():
+            hi -= 1
+        return seq[lo:hi]
+
+    items = _trim_items(items)
+    if not items:
+        return "", []
+
+    # 1. Markdown links [label](url) -> keep label's exact chars & boxes
+    cur_text = "".join(c for c, _ in items)
+    if "](" in cur_text:
+        rebuilt: list[tuple[str, TextBox | None]] = []
+        pos = 0
+        for m in _MD_LINK_RE.finditer(cur_text):
+            rebuilt.extend(items[pos : m.start()])
+            rebuilt.extend(items[m.start(1) : m.end(1)])
+            pos = m.end()
+        rebuilt.extend(items[pos:])
+        items = rebuilt
+
+    # 2. Strip non-spoken regex patterns in-place by masking matched spans
+    for pattern in (
+        _BARE_URL_RE,
+        _WWW_URL_RE,
+        _MD_HEADING_PREFIX_RE,
+        _MD_QUOTE_PREFIX_RE,
+        _UNORDERED_BULLET_PREFIX_RE,
+        _MD_INLINE_MARKERS_RE,
+        _REPEATED_DIVIDER_RE,
+        _STANDALONE_PIPE_RE,
+        _UNICODE_SUPERSCRIPT_RE,
+        _BRACKET_CITATION_RE,
+        _INLINE_CIRCLED_CITATION_RE,
+        _POST_PUNCT_CITATION_RE,
+    ):
+        cur_text = "".join(c for c, _ in items)
+        if not cur_text:
+            break
+        matches = list(pattern.finditer(cur_text))
+        if not matches:
+            continue
+        keep = [True] * len(items)
+        for m in matches:
+            for k in range(m.start(), m.end()):
+                keep[k] = False
+        items = [items[k] for k in range(len(items)) if keep[k]]
+
+    # 3. Convert list numbering "1." / "2. " -> "1、" preserving box of the dot
+    cur_text = "".join(c for c, _ in items)
+    if cur_text:
+        rebuilt = []
+        pos = 0
+        for m in _LIST_NUMBER_DOT_RE.finditer(cur_text):
+            rebuilt.extend(items[pos : m.start()])
+            rebuilt.extend(items[m.start(1) : m.end(1)])
+            rebuilt.extend(items[m.start(2) : m.end(2)])
+            dot_idx = m.end(2)
+            dot_box = items[dot_idx][1] if dot_idx < len(items) else None
+            rebuilt.append(("、", dot_box))
+            pos = m.end()
+        rebuilt.extend(items[pos:])
+        items = rebuilt
+
+    # 4. Filter decorative symbols & check readability
+    filtered: list[tuple[str, TextBox | None]] = []
+    has_readable = False
+    for ch, box in items:
+        if _is_decorative_non_spoken(ch):
+            continue
+        filtered.append((ch, box))
+        if not has_readable and (ch.isalnum() or _is_cjk(ch)):
+            has_readable = True
+
+    if not has_readable:
+        return "", []
+
+    filtered = _trim_items(filtered)
+    if not filtered:
+        return "", []
+
+    # 5. Collapse spaces (removing CJK-to-CJK gaps) while keeping boxes aligned
+    out_chars: list[str] = []
+    out_boxes: list[TextBox | None] = []
+    i = 0
+    n = len(filtered)
+    while i < n:
+        ch, box = filtered[i]
+        if ch.isspace():
+            ws_end = i
+            while ws_end < n and filtered[ws_end][0].isspace():
+                ws_end += 1
+            left_ch = out_chars[-1] if out_chars else None
+            right_ch = filtered[ws_end][0] if ws_end < n else None
+            if left_ch and right_ch and _is_cjk_clean_target(left_ch) and _is_cjk_clean_target(right_ch):
+                i = ws_end
+                continue
+            out_chars.append(" ")
+            out_boxes.append(box)
+            i = ws_end
+        else:
+            out_chars.append(ch)
+            out_boxes.append(box)
+            i += 1
+
+    # Final trim
+    lo = 0
+    hi = len(out_chars)
+    while lo < hi and out_chars[lo].isspace():
+        lo += 1
+    while hi > lo and out_chars[hi - 1].isspace():
+        hi -= 1
+    return "".join(out_chars[lo:hi]), out_boxes[lo:hi]
+
+
+def join_ocr_lines_with_boxes(lines: list[OcrLine], start_line_index: int = 0) -> OcrDocument:
+    """Reassemble OCR lines into natural paragraphs while keeping 1:1 per-char screen boxes."""
     if not lines:
-        return ""
+        return OcrDocument("", [], [])
     ctx = _build_layout_context(lines)
-    parts: list[str] = []
+    chars: list[str] = []
+    boxes: list[TextBox | None] = []
+    line_indices: list[int] = []
     prev_line: OcrLine | None = None
     prev_cleaned = ""
+    visual_line_idx = start_line_index
 
     for line in lines:
         raw_trimmed = line.text.lstrip()
         starts_list = bool(_LIST_ITEM_START.search(raw_trimmed))
-        cleaned = clean_single_line(line.text)
+        cleaned, cleaned_boxes = clean_single_line_with_boxes(line.text, line.char_boxes)
         if not cleaned:
             prev_line = None
             prev_cleaned = ""
             continue
 
-        if parts:
+        if chars:
             if (
                 prev_line is None
                 or starts_list
                 or bool(_LIST_ITEM_START.search(cleaned))
                 or _should_start_new_paragraph(prev_line, prev_cleaned, line, cleaned, ctx)
             ):
-                parts.append("\n")
+                chars.append("\n")
+                boxes.append(None)
+                line_indices.append(-1)
             else:
-                prev_char = parts[-1][-1]
+                prev_char = chars[-1]
                 if _needs_space(prev_char, cleaned[0]):
-                    parts.append(" ")
-        parts.append(cleaned)
+                    chars.append(" ")
+                    boxes.append(None)
+                    line_indices.append(visual_line_idx)
+
+        chars.extend(cleaned)
+        boxes.extend(cleaned_boxes)
+        line_indices.extend([visual_line_idx] * len(cleaned))
+        visual_line_idx += 1
         prev_line = line
         prev_cleaned = cleaned
 
-    return "".join(parts).strip()
+    # Trim leading/trailing whitespace safely
+    lo = 0
+    hi = len(chars)
+    while lo < hi and chars[lo].isspace():
+        lo += 1
+    while hi > lo and chars[hi - 1].isspace():
+        hi -= 1
+    return OcrDocument("".join(chars[lo:hi]), boxes[lo:hi], line_indices[lo:hi])
+
+
+def join_ocr_lines(lines: list[OcrLine]) -> str:
+    """Reassemble OCR lines into natural paragraphs with noise stripped."""
+    return join_ocr_lines_with_boxes(lines).text

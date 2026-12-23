@@ -15,7 +15,9 @@ hiddenimports = [
     'onnxruntime.capi.onnxruntime_inference_collection',
     'onnxruntime.capi.onnxruntime_pybind11_state',
     'numpy',
+    'PIL.ImageTk',
     'tts_reader.paddle_ocr',
+    'tts_reader.highlight_aligner',
 ]
 
 # Slim ONNX Runtime collection: only required C++ DLLs + core inference capi (no tools/quantization/transformers/sympy)

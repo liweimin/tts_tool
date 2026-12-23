@@ -4,26 +4,31 @@
 
 ---
 
-# 一、Windows 桌面版交接说明（v0.7.1）
+# 一、Windows 桌面版交接说明（v0.8.0）
 
 ## 1. 当前产品能力
-- Win10 / Win11 单文件绿色托盘工具（约 `65 MB`）：
-  - `Alt+Q`：划词朗读（UIA 优先 + 剪贴板兜底，分段极速开口，新触发立即打断旧朗读）；
-  - `Alt+R`：全屏内存级框选截图 + **离线 `PP-OCRv5_mobile` 流式识字朗读**（默认引擎，支持 Windows 原生 OCR 备用兜底；按需懒加载 + 5 分钟空闲自动释放内存；整屏先识前 2～3 行立刻开口播报，后台无缝续认与预合成）；
-  - `Alt+E`：框选截图保存 PNG 到指定目录，并将图片绝对路径写入剪贴板。
-- **微软 Edge 神经网络语音**（默认 `zh-CN-XiaoxiaoNeural`，双端点容灾 + 1～2 段超前预合成零停顿连播）+ 本地 SAPI5 无缝离线降级。
-- **统一排版、听觉降噪与段落级英译中**：同步 Android `v0.3.7` 段落重组与过滤逻辑，自动过滤裸网址、Markdown 符号、分隔线、装饰 Emoji、AI 上角标，并将 `1.`/`2.` 列表序号转为 `1、`、`2、`（避免读成「一点/二点」）；按段落独立判定语种，精准翻译英文段落并保护中文里的 `SAP`/`QACP`/`agent` 等专业词。
-- **纯原生 Win32 托盘右键菜单**：已移除卡顿的 Tkinter/`sv_ttk` 控制面板，右键托盘直接切换倍速（`0.8x / 1.0x / 1.2x / 1.5x / 1.8x`）、发音人、识字/语音引擎、自动翻译与开机自启；「高级与排障」直达 `config.json`、`app.log`、截图目录与配置热重载。
-- **开机自启加固**：绝对路径解析 `config.json`（避免开机工作目录在 `System32` 权限报错），支持 Win11 `StartupApproved` 重置与 `shell:startup` 快捷方式兜底。
+- Win10 / Win11 单文件绿色托盘工具（本地未压缩约 `65 MB`，GitHub Actions UPX 正式包约 `58 MB`）：
+  - `Alt+Q`：划词朗读（UIA 优先 + 剪贴板兜底，≤240 字一次性连贯合成，长文智能防孤儿尾句分段，新触发立即打断旧朗读）；
+  - `Alt+R`：手动拖框截屏 + **离线 `PP-OCRv5_mobile` 流式识字 + 冻结画面柔和短句高亮跟读与「点哪读哪」**（默认开启，可在托盘一键切换回纯后台模式；按需懒加载 + 5 分钟空闲自动释放内存；支持 Windows 原生 OCR 备用兜底）；
+    - 左键点当前亮句 / `Space` / 框内空白：暂停与毫秒级续播（暂停态切换为暖琥珀高亮）；
+    - 左键点框内其他任意句：立刻跳读并连续往后播（同片缓存 `0ms` 瞬跳，鼠标悬停手形提示）；`←` / `→` 切上/下一句；
+    - 左键点框外暗区 / 右键 / `Esc` / 鼠标滚轮 / 读完自然结束：立即退出冻结画面并停止朗读。
+  - `Alt+E`：框选截图保存 PNG 到指定目录，并将图片绝对路径写入剪贴板；
+  - **全局 `Esc` 秒停朗读**：复用主循环仅在朗读期间检测 `GetAsyncKeyState(VK_ESCAPE)`（0 新增线程/0 内存/不装钩子/不吞按键），无论 `Alt+Q` 还是后台 `Alt+R` 均可一键静音。
+- **微软 Edge 神经网络语音（`v0.3.9` 同款稳态加固）**：仅使用 `api.msedgeservices.com`，严格「首包超时 + 整片总硬超时」（首片/跳读 `3.2s/5.0s → 2.8s/4.2s` 换全新连接重试 1 次），同次朗读降级后剩余分片连坐走本地 SAPI5（不锁多屏长冷却），支持 `WordBoundary` 毫秒时间轴。
+- **统一排版、听觉降噪与段落级英译中**：同步 Android `v0.3.7` 段落重组与 1:1 坐标保持过滤，跳过裸网址、Markdown 符号、分隔线、装饰 Emoji、AI 上角标，并将 `1.`/`2.` 转为 `1、`、`2、`；按段落独立翻译纯英文并保护中文里的 `SAP`/`QACP`/`agent` 等专业词。
+- **纯原生 Win32 托盘右键菜单**：右键直调倍速（`0.8x / 1.0x / 1.2x / 1.5x / 1.8x`）、发音人、识字/语音引擎、截屏高亮跟读开关、英文自动翻译、开机自启与「停止朗读 (`Esc`)」；「高级与排障」直达 `config.json`、`app.log`、截图目录与热重载。
+- **开机自启加固**：绝对路径解析 `config.json`，支持 Win11 `StartupApproved` 重置与 `shell:startup` 快捷方式兜底。
 
 ## 2. 核心架构
-- `src/tts_reader/app.py`：主调度、流式 OCR→TTS 串联与请求抢占
+- `src/tts_reader/app.py`：主调度、高亮跟读/后台流式 OCR→TTS 串联、请求抢占与零开销 `Esc` 停读检测
 - `src/tts_reader/selection.py`：UIA + 剪贴板取词链路
-- `src/tts_reader/paddle_ocr.py`：纯 `ONNX Runtime + NumPy + Pillow`（零 OpenCV）PP-OCRv5_mobile 流式识字、懒加载与 300s 空闲自动卸载
-- `src/tts_reader/text_formatter.py`：版面感知自然段重组、不朗读噪声清洗与列表序号规整
-- `src/tts_reader/screen_ocr.py` & `overlay.py` & `ui_host.py`：单线程常驻 Tk 截屏框选蒙层与双 OCR 引擎调度（`winrt` 按需懒加载）
+- `src/tts_reader/paddle_ocr.py`：纯 `ONNX Runtime + NumPy + Pillow`（零 OpenCV）PP-OCRv5_mobile 流式识字、CTC Voronoi 逐字坐标映射、懒加载与 300s 空闲自动卸载
+- `src/tts_reader/highlight_aligner.py`：纯 Python 短句切分、Edge-TTS `WordBoundary` 毫秒时间轴对齐、英译中比例高亮与点击命中检测
+- `src/tts_reader/text_formatter.py`：版面感知自然段重组、1:1 坐标保持噪声清洗与列表序号规整
+- `src/tts_reader/screen_ocr.py` & `overlay.py` & `ui_host.py`：单线程常驻 Tk 截屏框选与 `HighlightReadingOverlay` 局部 `<1ms` 半透明高亮渲染、双 OCR 引擎调度（`winrt` 懒加载）
 - `src/tts_reader/translator.py`：段落级语言检测（`is_english_paragraph` / `translate_mixed_text`）与双通道免 Key 翻译
-- `src/tts_reader/speaker.py`：流式分片 Edge-TTS（1～2 段预合成）与 SAPI5 离线降级播放
+- `src/tts_reader/speaker.py`：流式分片 Edge-TTS、交互式高亮跟读会话（MCI 毫秒进度/暂停/缓存瞬跳 + SAPI5 逐句离线降级）与严格超时重试
 - `src/tts_reader/tray.py`：零延迟 Windows 原生 `pystray` 托盘右键菜单
 - `src/tts_reader/config.py` & `autostart.py`：配置持久化与开机自启
 - `scripts/prepare_paddle_models.py`：自动下载/复用、校验 SHA-256 并注入 ArgMax 的 PP-OCRv5 模型准备脚本
@@ -31,9 +36,10 @@
 ## 3. Windows 端防踩坑清单（重要）
 1. **`winrt` 与 `onnxruntime` 的 `msvcp140.dll` 冲突**：`winrt-runtime` 包内附带旧版 VS2019 `msvcp140.dll (14.29)`，若先于 `onnxruntime (VS2022 14.40+)` 加载会导致 `0xC0000005` 崩溃。
    - 运行时：`screen_ocr.py` 在懒加载 `winrt` 前会先 `ctypes.WinDLL("msvcp140.dll")` 预载新版运行库；
-   - 打包时：`tts-reader-uia.spec` 固定了 PyInstaller 依赖扫描顺序（`onnxruntime` 先于 `winrt`）、过滤掉 `winrt/msvcp140.dll` 并内置系统新版 `msvcp140.dll` / `vcruntime140*.dll`。切勿随意还原为 `collect_all('onnxruntime')` 或移除该过滤逻辑。
+   - 打包时：`tts-reader-uia.spec` 固定了 PyInstaller 依赖扫描顺序（`onnxruntime` 先于 `winrt`）、过滤掉 `winrt/msvcp140.dll` 并内置系统新版 `msvcp140.dll` / `vcruntime140*.dll`，且从 UPX 排除 `onnxruntime.dll` / `msvcp140.dll` / `vcruntime140*.dll`。切勿随意还原为 `collect_all('onnxruntime')` 或移除该过滤逻辑。
 2. **不要重新引入 `sv_ttk` / Tk 设置大窗**：用户明确偏好零卡顿原生托盘右键菜单 + 记事本改 `config.json`；且 `pystray.MenuItem` 回调签名严格限制 0～2 个参数（不可用第 3 个默认参数传值，须用外层闭包捕获）。
-3. **Tk 线程析构安全**：`ui_host.py` 的 `_drain_queue` 必须保持为实例方法（不能是捕获 `root` 的嵌套递归闭包），并在 Tk 线程 `finally` 中释放 `root` 后执行 `gc.collect()`，避免跨线程 GC 触发 `Tcl_AsyncDelete` 崩溃。
+3. **Tk 线程析构安全**：`ui_host.py` 的 `_drain_queue` 必须保持为实例方法（不能是捕获 `root` 的嵌套递归闭包），且所有 `ImageTk.PhotoImage` 引用须在 Tk 线程清空后执行 `gc.collect()`，避免跨线程 GC 触发 `Tcl_AsyncDelete` 崩溃。
+4. **不要用 `RegisterHotKey` 注册裸 `Esc`**：`RegisterHotKey` 会全局吞掉所有软件的 `Esc`；请保持当前的「仅朗读期间 `GetAsyncKeyState(VK_ESCAPE)` 非吞键轮询 + 启动排空旧位」设计。
 
 ## 4. 默认配置（`config.example.json`）
 ```json
@@ -52,6 +58,7 @@
   "tts_engine": "edge",
   "edge_voice": "zh-CN-XiaoxiaoNeural",
   "ocr_engine": "paddle",
+  "enable_screenshot_highlight": true,
   "autostart": true
 }
 ```
@@ -59,19 +66,17 @@
 ## 5. 最小回归与打包命令
 - 准备模型：`python scripts\prepare_paddle_models.py`
 - 语法检查：`python -m compileall src`
-- 单元测试：`$env:PYTHONPATH="src"; python -m unittest discover -s tests -v`
+- 单元测试：`$env:PYTHONPATH="src"; python -m unittest discover -s tests -v`（当前 32 项）
 - 冒烟测试：`.\scripts\smoke_test.ps1`
-- 打包 EXE：`.\scripts\build_exe_uia.ps1`（产物 `dist\tts-reader-uia.exe`，约 `65 MB`）
+- 打包 EXE：`.\scripts\build_exe_uia.ps1`（产物 `dist\tts-reader-uia.exe`）
 - 成品 EXE 离线识字自检：`dist\tts-reader-uia.exe --ocr-file <img.png> --ocr-engine paddle --ocr-out out.json`
 - 日志位置：`%LOCALAPPDATA%\tts-reader\logs\app.log`（滚动保留 `app.log` + `app.log.1`）
 - 历史调研归档：`doc/archive/`（早期 `v0.3.x` 优化记录，**请勿将其中的旧结构当作当前现状**）
 
-## 6. 已知待观察项与后续候选优化（按需处理）
-> 当前 `v0.7.1` 在网络正常时体验稳定（单线程串行合成、无双线并发限流、无心跳续命死锁），以下项为对照 Android `v0.3.8-paddle` 排查出的边缘隐患，先记录备忘，后续若在实际使用中频繁遇到微软语音卡顿再按需优化：
-- **Edge-TTS 超时收敛与熔断降级（`src/tts_reader/speaker.py`）**：
-  1. **缩短最坏等待上限并增加总硬超时**：目前 `_async_edge_synthesize` 串行尝试 3 轮（`primary` → `primary-retry` → 已废弃旧域名 `legacy: speech.platform.bing.com`），单次仅设 `connect_timeout=6s / receive_timeout=12s` 而无 `asyncio.wait_for` 整片硬超时及首包音频超时，微软抽风时最坏仍需等待 `25~36s` 才切回 SAPI5；建议移除 `legacy` 旧端点（顺带消除快速打断重读时并发修改全局 `_edge_constants.WSS_URL` 的竞态），改为「首包/整片总硬超时 + 主端点全新连接重试 1 次（总上限压至约 `6s`）」。
-  2. **同段连坐降级**：长文本分多片朗读时，若当前请求已有任意分片因微软超时切到本地 SAPI5，同一次朗读的剩余分片应直接走本地，避免每片重复白等超时。
-  3. **跨次 2 分钟冷却熔断**：参照 Android `EdgeHealthTracker`，单次降级后下一次触发自动探回微软；若**连续 2 次**触发均超时/失败，则自动静默冷却 **2 分钟**直走本地 SAPI5，冷却到期后自动试探恢复微软语音。
+## 6. 已在 `v0.8.0` 落地（毕业记录）
+- ~~Edge-TTS 移除废弃 `legacy` 旧域名、接入严格首包/整片总硬超时（首片 `3.2s/5.0s → 2.8s/4.2s`）与同次朗读连坐降级本地 SAPI5（不锁多屏长冷却）~~
+- ~~截屏冻结画面短句柔和圆角高亮跟读 + 点亮句暂停/继续 + 点他句跳读连播 + 点击框外/右键/滚轮/`Esc` 瞬退~~
+- ~~全局零额外内存 `Esc` 立即停止朗读（覆盖 `Alt+Q` 与后台 `Alt+R`）~~
 
 ---
 

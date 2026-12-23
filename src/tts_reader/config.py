@@ -90,6 +90,7 @@ class AppConfig:
     tts_engine: str = "edge"
     edge_voice: str = "zh-CN-XiaoxiaoNeural"
     ocr_engine: str = "paddle"
+    enable_screenshot_highlight: bool = True
     autostart: bool = True
 
 

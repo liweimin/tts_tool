@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
+### Added & Improved
+- **Windows 端截屏静止画面 + 短句实时高亮跟读 + 「点哪读哪」与「点亮句暂停」**：
+  - 新增 [highlight_aligner.py](src/tts_reader/highlight_aligner.py) 与 `HighlightReadingOverlay`（[overlay.py](src/tts_reader/overlay.py)），移植安卓端 `PP-OCRv5` CTC 逐字屏幕坐标映射（Voronoi 中点切分 + 1:1 噪声清洗坐标保持）、短句切分及 Edge-TTS 毫秒级 `WordBoundary` 时间轴对齐（同时支持 Windows 原生 OCR 词框与 SAPI5 离线逐句高亮）。
+  - 按 `Alt+R` 手动拖框松手后原地保持 1:1 清晰静止画面（框外轻微压暗、框内原画清晰、零悬浮按钮/文字遮挡），仅对当前 1～2 行局部矩形做 `< 1ms` 柔和圆角半透明合成（播放态清透天青色、暂停态暖琥珀色，自动适配浅/深底色，零闪屏、不增第三方依赖）。
+  - 完整键鼠交互：**左键点当前高亮句（或 `Space` / 框内空白）**原地暂停/毫秒级继续；**左键点框内其他任意句**立刻跳读连播（悬停手形提示，同片内缓存 `0ms` 瞬跳）；**`←` / `→` 方向键**切换上/下一句；**左键点框外暗区 / 右键任意处 / `Esc` / 鼠标滚轮 / 读完自然结束**立即关闭画面并停读。
+  - 托盘右键菜单（[tray.py](src/tts_reader/tray.py)）新增 **`截屏高亮跟读 (点哪读哪)`** 总开关（`enable_screenshot_highlight`，默认开启，可一键切回纯后台朗读）。
+- **零额外内存的全局 `Esc` 立即停止朗读**：
+  - [app.py](src/tts_reader/app.py) 复用主循环在**仅朗读期间**检测 `Esc`（0 新增线程、0 KB 额外内存、不装全局键盘钩子、不吞其他软件 `Esc`），解决 `Alt+Q` 划词朗读与后台 `Alt+R` 朗读无法一键停读的痛点；托盘菜单同步增加 **`停止朗读 (Esc)`**。
+- **同步 Android `v0.3.9` Edge-TTS 稳定性加固与句末安全流式切分**：
+  - [speaker.py](src/tts_reader/speaker.py) 移除已废弃的 `speech.platform.bing.com` 旧域名与全局 URL 竞态，接入严格「首包音频超时 + 整片总硬超时」（首片/跳读 `3.2s/5.0s → 2.8s/4.2s` 换全新连接重试 1 次）及同一次朗读内连坐降级本地 SAPI5（不锁多屏长冷却，下次触发自动恢复微软语音）。
+  - [paddle_ocr.py](src/tts_reader/paddle_ocr.py) 升级首段流式切分为句末安全策略，避免跨行句子被从中间劈断。
+
 ## [Android 0.3.9-paddle] - 2026-12-20
 
 ### Fixed & Improved

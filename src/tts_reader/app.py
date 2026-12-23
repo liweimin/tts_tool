@@ -14,7 +14,9 @@ import win32clipboard
 import win32con
 
 from .config import AppConfig, DEFAULT_CONFIG_PATH, parse_hotkey, read_config, validate_config, write_config
+from .highlight_aligner import OcrDocument, build_clauses_for_document
 from .hotkey import GlobalHotkeyListener
+from .overlay import HighlightReadingOverlay
 from .screen_ocr import ScreenOcrReader
 from .selection import get_selected_text
 from .speaker import Speaker
@@ -27,6 +29,7 @@ from . import autostart
 
 LOGGER = logging.getLogger(__name__)
 _USER32 = ctypes.windll.user32
+_VK_ESCAPE = 0x1B
 
 
 class ReaderApp:
@@ -76,6 +79,7 @@ class ReaderApp:
             get_config=self.get_config,
             on_update_config=self.apply_config,
             on_replay=self._on_replay,
+            on_stop_speech=self._on_stop_speech,
             on_read_screenshot=self._on_screenshot_hotkey,
             on_open_config=self._open_config_file,
             on_reload_config=self._force_reload_config,
@@ -88,6 +92,9 @@ class ReaderApp:
         self._last_text: str | None = None
         self._request_lock = threading.Lock()
         self._request_seq = 0
+        self._overlay_lock = threading.Lock()
+        self._active_highlight_overlay: HighlightReadingOverlay | None = None
+        self._esc_armed = False
 
     def start(self) -> None:
         LOGGER.info("Starting app.")
@@ -115,12 +122,47 @@ class ReaderApp:
             if time.monotonic() >= next_config_check:
                 self._reload_config_if_needed()
                 next_config_check = time.monotonic() + 0.5
-            time.sleep(0.12)
+            speaking = self._poll_esc_stop_if_speaking()
+            time.sleep(0.035 if speaking else 0.12)
 
         self.stop()
 
+    def _poll_esc_stop_if_speaking(self) -> bool:
+        """Zero-hook, zero-RAM Esc detector active strictly while speaking (never swallows Esc)."""
+        if not self._speaker.is_speaking:
+            self._esc_armed = False
+            return False
+
+        try:
+            state = int(_USER32.GetAsyncKeyState(_VK_ESCAPE))
+        except Exception:
+            return True
+
+        if not self._esc_armed:
+            # First poll when speech starts: drain any stale pre-speech 0x0001 bit;
+            # stay unarmed until Esc is released if the user was holding it.
+            if not (state & 0x8000):
+                self._esc_armed = True
+            return True
+
+        if state & 0x8001:
+            self._esc_armed = False
+            self._stop_current_speech(source="esc_key")
+            return False
+        return True
+
+    def _stop_current_speech(self, source: str = "manual") -> None:
+        self._next_request_id()
+        self._close_active_highlight_overlay()
+        self._speaker.interrupt()
+        LOGGER.info("Speech stopped via %s.", source)
+
+    def _on_stop_speech(self) -> None:
+        self._stop_current_speech(source="tray_menu")
+
     def stop(self) -> None:
         LOGGER.info("Stopping app.")
+        self._close_active_highlight_overlay()
         self._tray.stop()
         self._text_hotkey.stop()
         self._screenshot_hotkey.stop()
@@ -130,6 +172,13 @@ class ReaderApp:
         self._ui_host.stop()
         LOGGER.info("App stopped.")
 
+    def _close_active_highlight_overlay(self) -> None:
+        with self._overlay_lock:
+            overlay = self._active_highlight_overlay
+            self._active_highlight_overlay = None
+        if overlay is not None:
+            overlay.close()
+
     def request_stop(self) -> None:
         self._shutdown_event.set()
 
@@ -138,6 +187,7 @@ class ReaderApp:
             config = self._config
             speaker = self._speaker
         request_id = self._next_request_id()
+        self._close_active_highlight_overlay()
         speaker.interrupt()
 
         window_title = _active_window_title()
@@ -196,14 +246,25 @@ class ReaderApp:
             config = self._config
             speaker = self._speaker
         request_id = self._next_request_id()
+        self._close_active_highlight_overlay()
         speaker.interrupt()
 
         window_title = _active_window_title()
         LOGGER.info(
-            "Screenshot hotkey triggered on window: %s (request_id=%s)",
+            "Screenshot hotkey triggered on window: %s (request_id=%s, highlight=%s)",
             window_title,
             request_id,
+            config.enable_screenshot_highlight,
         )
+
+        if config.enable_screenshot_highlight:
+            self._start_highlight_screenshot_reading(
+                request_id=request_id,
+                config=config,
+                speaker=speaker,
+                window_title=window_title,
+            )
+            return
 
         stream_gen: int | None = None
         spoken_parts: list[str] = []
@@ -284,11 +345,195 @@ class ReaderApp:
         with self._last_text_lock:
             self._last_text = full_spoken
 
+    def _start_highlight_screenshot_reading(
+        self,
+        request_id: int,
+        config: AppConfig,
+        speaker: Speaker,
+        window_title: str,
+    ) -> None:
+        capture_started_at = time.perf_counter()
+        session_holder: dict[str, int | bool | None] = {"gen": None, "dismissed": False}
+        holder_lock = threading.Lock()
+
+        def _is_aborted() -> bool:
+            with holder_lock:
+                if session_holder["dismissed"]:
+                    return True
+            return not self._is_latest_request(request_id)
+
+        def _clear_overlay_ref(target: HighlightReadingOverlay) -> None:
+            with self._overlay_lock:
+                if self._active_highlight_overlay is target:
+                    self._active_highlight_overlay = None
+
+        def _on_toggle_pause() -> None:
+            with holder_lock:
+                gen = session_holder["gen"]
+            if isinstance(gen, int):
+                speaker.toggle_pause(gen)
+
+        def _on_jump_clause(global_idx: int) -> None:
+            with holder_lock:
+                gen = session_holder["gen"]
+            if isinstance(gen, int):
+                speaker.jump_to_clause(gen, global_idx)
+
+        def _on_step_clause(delta: int) -> None:
+            with holder_lock:
+                gen = session_holder["gen"]
+            if isinstance(gen, int):
+                speaker.step_clause(gen, delta)
+
+        def _on_dismiss() -> None:
+            with holder_lock:
+                session_holder["dismissed"] = True
+                gen = session_holder["gen"]
+            _clear_overlay_ref(overlay)
+            if isinstance(gen, int):
+                speaker.stop_interactive_session(gen)
+            LOGGER.info("Highlight reading dismissed by user (request_id=%s).", request_id)
+
+        def _on_cancel_selection() -> None:
+            with holder_lock:
+                session_holder["dismissed"] = True
+            _clear_overlay_ref(overlay)
+            LOGGER.info("Highlight screenshot capture cancelled by user (window=%s).", window_title)
+
+        def _on_crop_confirmed(cropped, crop_origin: tuple[int, int], ov: HighlightReadingOverlay) -> None:
+            capture_ms = int((time.perf_counter() - capture_started_at) * 1000)
+            ocr_started = time.perf_counter()
+            spoken_parts: list[str] = []
+            emitted_chars = 0
+            translated_any_chunk = False
+            max_chars = config.max_chars
+
+            def _ensure_session() -> int | None:
+                with holder_lock:
+                    if session_holder["dismissed"] or not self._is_latest_request(request_id):
+                        return None
+                    existing = session_holder["gen"]
+                    if isinstance(existing, int):
+                        return existing
+
+                    def _on_session_finished() -> None:
+                        _clear_overlay_ref(ov)
+                        ov.close()
+
+                    new_gen = speaker.begin_interactive_session(
+                        on_highlight=ov.set_highlight,
+                        on_pause_changed=ov.set_paused,
+                        on_finished=_on_session_finished,
+                    )
+                    session_holder["gen"] = new_gen
+                    return new_gen
+
+            def _on_doc_chunk(doc_chunk: OcrDocument) -> None:
+                nonlocal emitted_chars, translated_any_chunk
+                if _is_aborted():
+                    return
+                remaining = max_chars - emitted_chars
+                if remaining <= 0:
+                    return
+                trimmed_doc = doc_chunk.slice(0, remaining) if len(doc_chunk.text) > remaining else doc_chunk
+                if not trimmed_doc.text.strip():
+                    return
+                emitted_chars += len(trimmed_doc.text)
+
+                clauses = build_clauses_for_document(trimmed_doc)
+                if not clauses:
+                    return
+
+                spoken_text = trimmed_doc.text
+                is_translated = False
+                if config.enable_auto_translation:
+                    translated_piece, translated = translator.translate_mixed_text(spoken_text)
+                    if translated:
+                        translated_any_chunk = True
+                        spoken_text = translated_piece
+                        is_translated = True
+
+                if not spoken_text.strip() or _is_aborted():
+                    return
+
+                gen = _ensure_session()
+                if gen is None:
+                    return
+                spoken_parts.append(spoken_text)
+                interactive_clauses = speaker.append_interactive_chunk(
+                    gen=gen,
+                    spoken_text=spoken_text,
+                    clauses=clauses,
+                    is_translated=is_translated,
+                )
+                if interactive_clauses:
+                    ov.add_clauses(interactive_clauses)
+
+            doc, method = self._screen_ocr.recognize_document(
+                cropped,
+                crop_origin=crop_origin,
+                on_doc_chunk=_on_doc_chunk,
+                abort_if=_is_aborted,
+            )
+            ocr_ms = int((time.perf_counter() - ocr_started) * 1000)
+
+            with holder_lock:
+                gen = session_holder["gen"]
+            if isinstance(gen, int):
+                speaker.finish_interactive_input(gen)
+
+            if _is_aborted():
+                return
+
+            if (not doc or not doc.text) and not spoken_parts:
+                LOGGER.warning(
+                    "No text recognized from highlight screenshot (method=%s, window=%s, capture_ms=%s, ocr_ms=%s).",
+                    method,
+                    window_title,
+                    capture_ms,
+                    ocr_ms,
+                )
+                _clear_overlay_ref(ov)
+                ov.close()
+                if not config.skip_if_no_text:
+                    speaker.speak("截图未识别到文本")
+                return
+
+            full_spoken = "\n".join(spoken_parts) if spoken_parts else (doc.text if doc else "")[:max_chars]
+            if translated_any_chunk:
+                LOGGER.info("Paragraph-level EN->ZH translation applied to highlight screenshot text.")
+            LOGGER.info(
+                "Captured highlight screenshot text: %s chars via %s (window=%s, capture_ms=%s, ocr_ms=%s, pixels=%s, preview=%r).",
+                len(full_spoken),
+                method,
+                window_title,
+                capture_ms,
+                ocr_ms,
+                cropped.width * cropped.height,
+                _text_preview(full_spoken),
+            )
+            with self._last_text_lock:
+                self._last_text = full_spoken
+
+        overlay = HighlightReadingOverlay(
+            ui_host=self._ui_host,
+            on_crop_confirmed=_on_crop_confirmed,
+            on_cancel_selection=_on_cancel_selection,
+            on_toggle_pause=_on_toggle_pause,
+            on_jump_clause=_on_jump_clause,
+            on_step_clause=_on_step_clause,
+            on_dismiss=_on_dismiss,
+        )
+        with self._overlay_lock:
+            self._active_highlight_overlay = overlay
+        overlay.start()
+
     def _on_save_screenshot_hotkey(self) -> None:
         with self._state_lock:
             config = self._config
             speaker = self._speaker
         request_id = self._next_request_id()
+        self._close_active_highlight_overlay()
         speaker.interrupt()
 
         window_title = _active_window_title()
@@ -342,6 +587,7 @@ class ReaderApp:
             with self._state_lock:
                 speaker = self._speaker
             self._next_request_id()
+            self._close_active_highlight_overlay()
             speaker.interrupt()
             speaker.speak(text)
 

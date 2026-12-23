@@ -13,5 +13,6 @@
   "tts_engine": "edge",
   "edge_voice": "zh-CN-XiaoxiaoNeural",
   "ocr_engine": "paddle",
+  "enable_screenshot_highlight": true,
   "autostart": true
 }

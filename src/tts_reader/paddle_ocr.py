@@ -25,7 +25,8 @@ from typing import Callable
 import numpy as np
 from PIL import Image
 
-from .text_formatter import OcrLine, join_ocr_lines
+from .highlight_aligner import OcrDocument, TextBox
+from .text_formatter import OcrLine, join_ocr_lines, join_ocr_lines_with_boxes
 
 LOGGER = logging.getLogger(__name__)
 
@@ -287,17 +288,122 @@ def extract_text_regions(scores: np.ndarray, image_width: int, image_height: int
     return regions
 
 
-def decode_ctc(tokens: np.ndarray, alphabet: list[str]) -> str:
+@dataclass(frozen=True)
+class DecodedChar:
+    text: str
+    start_step: int
+    end_step: int
+
+
+@dataclass(frozen=True)
+class CtcDecodeResult:
+    text: str
+    chars: list[DecodedChar]
+    total_steps: int
+
+
+def decode_ctc_with_steps(tokens: np.ndarray, alphabet: list[str]) -> CtcDecodeResult:
     flat = tokens.reshape(-1)
+    total_steps = int(flat.shape[0])
     max_idx = len(alphabet)
     pieces: list[str] = []
+    chars: list[DecodedChar] = []
     previous = 0
-    for token in flat.tolist():
+    for step, token in enumerate(flat.tolist()):
         label = int(token)
-        if 0 < label <= max_idx and label != previous:
-            pieces.append(alphabet[label - 1])
+        if 0 < label <= max_idx:
+            if label != previous:
+                piece = alphabet[label - 1]
+                pieces.append(piece)
+                chars.append(DecodedChar(text=piece, start_step=step, end_step=step + 1))
+            elif chars:
+                last = chars[-1]
+                chars[-1] = DecodedChar(text=last.text, start_step=last.start_step, end_step=step + 1)
         previous = label
-    return "".join(pieces)
+    return CtcDecodeResult(text="".join(pieces), chars=chars, total_steps=total_steps)
+
+
+def decode_ctc(tokens: np.ndarray, alphabet: list[str]) -> str:
+    return decode_ctc_with_steps(tokens, alphabet).text
+
+
+def _proportional_char_boxes(text: str, left: float, top: float, right: float, bottom: float) -> list[TextBox]:
+    weights = [0.4 if ch.isspace() else (0.55 if ord(ch) <= 0x7F else 1.0) for ch in text]
+    total = max(1.0, sum(weights))
+    width = max(1.0, right - left)
+    acc = 0.0
+    out: list[TextBox] = []
+    for w in weights:
+        x0 = left + width * (acc / total)
+        acc += w
+        x1 = left + width * (acc / total)
+        out.append(TextBox(x0, top, max(x1, x0 + 1.0), bottom))
+    return out
+
+
+def map_char_boxes(
+    decoded: CtcDecodeResult,
+    region: Region,
+    resized_width: int,
+    padded_width: int,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> list[TextBox]:
+    """Map CTC character timesteps to full-screen TextBoxes using Voronoi midpoints."""
+    if not decoded.text:
+        return []
+    raw_top = float(region.line_bounds[0] + offset_y)
+    raw_bottom = max(raw_top + 2.0, float(region.line_bounds[1] + offset_y))
+    raw_height = max(4.0, raw_bottom - raw_top)
+    crop_top = float(region.crop.top + offset_y)
+    crop_bottom = float(region.crop.bottom + offset_y)
+    crop_left = float(region.crop.left + offset_x)
+    crop_right = float(region.crop.right + offset_x)
+
+    top = max(crop_top, raw_top - raw_height * 0.24)
+    bottom = max(top + 2.0, min(crop_bottom, raw_bottom + raw_height * 0.28))
+    h_margin = raw_height * 0.28
+    ink_left = max(crop_left, float(region.ink_horizontal_bounds[0] + offset_x) - h_margin)
+    ink_right = max(ink_left + 2.0, min(crop_right, float(region.ink_horizontal_bounds[1] + offset_x) + h_margin))
+    crop_width = max(1.0, float(region.crop.width))
+    line_height = max(4.0, bottom - top)
+
+    if not decoded.chars or decoded.total_steps <= 0 or resized_width <= 0 or padded_width <= 0:
+        return _proportional_char_boxes(decoded.text, ink_left, top, ink_right, bottom)
+
+    active_steps = max(1.0, float(decoded.total_steps) * float(resized_width) / float(padded_width))
+    centers: list[float] = []
+    for dc in decoded.chars:
+        mid_step = (dc.start_step + dc.end_step) * 0.5
+        frac = max(0.0, min(1.0, mid_step / active_steps))
+        centers.append(max(ink_left, min(ink_right, crop_left + frac * crop_width)))
+
+    est_half_char = max(2.0, line_height * 0.48)
+    max_half_span = max(4.0, line_height * 0.85)
+    boxes: list[TextBox] = []
+    last_idx = len(decoded.chars) - 1
+    for i, dc in enumerate(decoded.chars):
+        c = centers[i]
+        if i == 0:
+            left = min(ink_left, c)
+        else:
+            mid = (centers[i - 1] + c) * 0.5
+            left = max(ink_left, max(mid, c - max_half_span))
+        if i == last_idx:
+            right = min(crop_right, max(ink_right, c + est_half_char * 0.5))
+        else:
+            mid = (c + centers[i + 1]) * 0.5
+            right = min(ink_right, min(mid, c + max_half_span))
+        safe_right = max(left + 1.0, right)
+
+        sub_len = len(dc.text)
+        if sub_len <= 1:
+            boxes.append(TextBox(left, top, safe_right, bottom))
+        else:
+            step_w = (safe_right - left) / float(sub_len)
+            for k in range(sub_len):
+                boxes.append(TextBox(left + k * step_w, top, left + (k + 1) * step_w, bottom))
+    return boxes
 
 
 def _compute_line_ink_density(crop_rgb: np.ndarray) -> float | None:
@@ -334,7 +440,7 @@ def _encode_det_input(image_rgb: Image.Image) -> np.ndarray:
     return np.ascontiguousarray(norm[None, :, :, :], dtype=np.float32)
 
 
-def _encode_rec_input(crop_rgb: Image.Image) -> np.ndarray:
+def _encode_rec_input_with_meta(crop_rgb: Image.Image) -> tuple[np.ndarray, int, int]:
     height = 48
     width = max(1, min(1536, math.ceil(crop_rgb.width * height / max(1, crop_rgb.height))))
     padded_width = max(64, ((width + 31) // 32) * 32)
@@ -343,6 +449,11 @@ def _encode_rec_input(crop_rgb: Image.Image) -> np.ndarray:
     bgr = (arr[:, :, ::-1].transpose(2, 0, 1) - _REC_MEAN) / _REC_STD
     tensor = np.zeros((1, 3, height, padded_width), dtype=np.float32)
     tensor[0, :, :, :width] = bgr
+    return tensor, width, padded_width
+
+
+def _encode_rec_input(crop_rgb: Image.Image) -> np.ndarray:
+    tensor, _, _ = _encode_rec_input_with_meta(crop_rgb)
     return tensor
 
 
@@ -473,7 +584,23 @@ class PaddleOcrEngine:
         on_chunk: Callable[[str], None] | None = None,
         abort_if: Callable[[], bool] | None = None,
     ) -> str | None:
-        """Recognize text top-to-bottom, optionally emitting chunks early for low-latency TTS."""
+        doc = self.recognize_document_streaming(
+            image,
+            crop_origin=(0, 0),
+            on_doc_chunk=(lambda d: on_chunk(d.text)) if on_chunk is not None else None,
+            abort_if=abort_if,
+        )
+        return doc.text if doc and doc.text else None
+
+    def recognize_document_streaming(
+        self,
+        image: Image.Image,
+        crop_origin: tuple[int, int] = (0, 0),
+        on_doc_chunk: Callable[[OcrDocument], None] | None = None,
+        abort_if: Callable[[], bool] | None = None,
+    ) -> OcrDocument | None:
+        """Recognize text top-to-bottom with 1:1 per-char full-screen boxes, emitting chunks early."""
+        offset_x, offset_y = crop_origin
         with self._lock:
             t_start = time.perf_counter()
             self._ensure_loaded_locked()
@@ -500,22 +627,24 @@ class PaddleOcrEngine:
 
             all_lines: list[OcrLine] = []
             pending_lines: list[OcrLine] = []
-            emitted_chunks: list[str] = []
+            emitted_docs: list[OcrDocument] = []
             first_chunk_ms: int | None = None
+            line_idx_cursor = 0
 
             def _flush_pending() -> None:
-                nonlocal first_chunk_ms
+                nonlocal first_chunk_ms, line_idx_cursor
                 if not pending_lines:
                     return
-                chunk_text = join_ocr_lines(pending_lines)
+                doc_chunk = join_ocr_lines_with_boxes(pending_lines, start_line_index=line_idx_cursor)
+                line_idx_cursor += len(pending_lines)
                 pending_lines.clear()
-                if not chunk_text:
+                if not doc_chunk.text:
                     return
-                emitted_chunks.append(chunk_text)
+                emitted_docs.append(doc_chunk)
                 if first_chunk_ms is None:
                     first_chunk_ms = int((time.perf_counter() - t_start) * 1000)
-                if on_chunk is not None:
-                    on_chunk(chunk_text)
+                if on_doc_chunk is not None:
+                    on_doc_chunk(doc_chunk)
 
             for reg in regions:
                 if abort_if and abort_if():
@@ -523,51 +652,70 @@ class PaddleOcrEngine:
                     return None
                 box = reg.crop
                 crop = rgb_img.crop((box.left, box.top, box.right, box.bottom))
-                rec_input = _encode_rec_input(crop)
+                rec_input, resized_w, padded_w = _encode_rec_input_with_meta(crop)
                 rec_out = self._rec_session.run(None, {self._rec_input_name: rec_input})[0]
                 if rec_out.ndim == 3:
                     tokens = np.argmax(rec_out, axis=2)
                 else:
                     tokens = rec_out
-                line_text = decode_ctc(tokens, self._alphabet)
-                if not line_text.strip():
+                decoded = decode_ctc_with_steps(tokens, self._alphabet)
+                if not decoded.text.strip():
                     continue
+                char_boxes = map_char_boxes(
+                    decoded=decoded,
+                    region=reg,
+                    resized_width=resized_w,
+                    padded_width=padded_w,
+                    offset_x=offset_x,
+                    offset_y=offset_y,
+                )
                 ink_density = _compute_line_ink_density(np.asarray(crop, dtype=np.uint8))
                 ocr_line = OcrLine(
-                    text=line_text,
+                    text=decoded.text,
                     v_bounds=reg.line_bounds,
                     h_bounds=reg.ink_horizontal_bounds,
                     ink_density=ink_density,
+                    char_boxes=char_boxes,
                 )
                 all_lines.append(ocr_line)
 
-                if on_chunk is not None:
+                if on_doc_chunk is not None:
                     pending_lines.append(ocr_line)
                     pending_chars = sum(len(item.text) for item in pending_lines)
-                    tail = line_text.rstrip()
+                    tail = decoded.text.rstrip()
                     ends_sentence = tail.endswith(("。", "！", "？", "!", "?", "；", ";", "：", ":"))
+                    ends_clause = ends_sentence or tail.endswith(("，", ",", "、"))
                     if first_chunk_ms is None:
-                        # Fast first chunk (~1-3 lines) so TTS starts speaking in ~1s even on full screen
-                        if (ends_sentence and pending_chars >= 12) or pending_chars >= 48 or len(pending_lines) >= 3:
+                        # Sentence-safe fast first chunk: wait 1-2 extra lines if mid-sentence
+                        if (
+                            (ends_sentence and pending_chars >= 12)
+                            or (ends_clause and pending_chars >= 45)
+                            or pending_chars >= 95
+                            or len(pending_lines) >= 4
+                        ):
                             _flush_pending()
                     else:
-                        # Larger, natural chunks while audio is already playing
-                        if (ends_sentence and pending_chars >= 90) or pending_chars >= 180 or len(pending_lines) >= 6:
+                        if (
+                            (ends_sentence and pending_chars >= 90)
+                            or (ends_clause and pending_chars >= 160)
+                            or pending_chars >= 240
+                            or len(pending_lines) >= 7
+                        ):
                             _flush_pending()
 
-            if on_chunk is not None:
+            if on_doc_chunk is not None:
                 if not (abort_if and abort_if()):
                     _flush_pending()
-                formatted = "\n".join(emitted_chunks)
+                merged_doc = _concat_ocr_documents(emitted_docs)
             else:
-                formatted = join_ocr_lines(all_lines)
+                merged_doc = join_ocr_lines_with_boxes(all_lines)
 
             t_done = time.perf_counter()
             self._reset_idle_timer_locked()
 
             LOGGER.info(
                 "PP-OCRv5 recognized %d chars in %d lines (load=%dms, det=%dms, ttft=%dms, rec+fmt=%dms, total=%dms).",
-                len(formatted),
+                len(merged_doc.text),
                 len(all_lines),
                 int((t_loaded - t_start) * 1000),
                 int((t_det - t_loaded) * 1000),
@@ -575,4 +723,23 @@ class PaddleOcrEngine:
                 int((t_done - t_det) * 1000),
                 int((t_done - t_start) * 1000),
             )
-            return formatted or None
+            return merged_doc if merged_doc.text else None
+
+
+def _concat_ocr_documents(docs: list[OcrDocument]) -> OcrDocument:
+    if not docs:
+        return OcrDocument("", [], [])
+    if len(docs) == 1:
+        return docs[0]
+    chars: list[str] = []
+    boxes: list[TextBox | None] = []
+    line_indices: list[int] = []
+    for idx, d in enumerate(docs):
+        if idx > 0 and chars:
+            chars.append("\n")
+            boxes.append(None)
+            line_indices.append(-1)
+        chars.extend(d.text)
+        boxes.extend(d.char_boxes)
+        line_indices.extend(d.line_indices)
+    return OcrDocument("".join(chars), boxes, line_indices)

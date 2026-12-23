@@ -74,10 +74,12 @@ class TrayIcon:
         on_open_logs: Callable[[], None],
         on_open_screenshot_dir: Callable[[], None],
         on_exit: Callable[[], None],
+        on_stop_speech: Callable[[], None] | None = None,
     ) -> None:
         self._get_config = get_config
         self._on_update_config = on_update_config
         self._on_replay = on_replay
+        self._on_stop_speech = on_stop_speech
         self._on_read_screenshot = on_read_screenshot
         self._on_open_config = on_open_config
         self._on_reload_config = on_reload_config
@@ -172,11 +174,22 @@ class TrayIcon:
                 lambda _item: f"截图识字朗读 ({self._get_config().screenshot_hotkey.upper()})",
                 lambda _icon, _item: self._on_read_screenshot(),
             ),
+            pystray.MenuItem(
+                "停止朗读 (Esc)",
+                lambda _icon, _item: self._on_stop_speech() if self._on_stop_speech else None,
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(lambda _item: _speed_summary_label(self._get_config().tts_rate), speed_menu),
             pystray.MenuItem("发音人 (Edge)", voice_menu),
             pystray.MenuItem("识字引擎 (OCR)", ocr_menu),
             pystray.MenuItem("语音合成引擎", tts_engine_menu),
+            pystray.MenuItem(
+                "截屏高亮跟读 (点哪读哪)",
+                lambda _icon, _item: self._mutate_config(
+                    enable_screenshot_highlight=not self._get_config().enable_screenshot_highlight
+                ),
+                checked=lambda _item: self._get_config().enable_screenshot_highlight,
+            ),
             pystray.MenuItem(
                 "英文段落自动翻译",
                 lambda _icon, _item: self._mutate_config(

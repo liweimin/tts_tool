@@ -11,8 +11,9 @@ from typing import Any, Callable, TYPE_CHECKING
 
 from PIL import Image
 
+from .highlight_aligner import OcrDocument, TextBox
 from .overlay import ScreenshotOverlay
-from .text_formatter import clean_single_line
+from .text_formatter import OcrLine, clean_single_line, join_ocr_lines_with_boxes
 
 if TYPE_CHECKING:
     from .paddle_ocr import PaddleOcrEngine
@@ -160,13 +161,14 @@ class ScreenOcrReader:
             image_pixels=pixels,
         )
 
-    def recognize_image(
+    def recognize_document(
         self,
         image: Image.Image,
-        on_chunk: Callable[[str], None] | None = None,
+        crop_origin: tuple[int, int] = (0, 0),
+        on_doc_chunk: Callable[[OcrDocument], None] | None = None,
         abort_if: Callable[[], bool] | None = None,
-    ) -> tuple[str | None, str]:
-        """Recognize text using configured OCR engine (PP-OCRv5 default, with Windows OCR fallback)."""
+    ) -> tuple[OcrDocument | None, str]:
+        """Recognize text with per-character full-screen bounding boxes for highlight reading."""
         if self._ocr_engine_mode == "paddle":
             try:
                 paddle_engine = self._get_paddle_engine()
@@ -175,17 +177,37 @@ class ScreenOcrReader:
                 paddle_engine = None
             if paddle_engine is not None and paddle_engine.is_available():
                 try:
-                    text = paddle_engine.recognize_streaming(image, on_chunk=on_chunk, abort_if=abort_if)
-                    return text, "overlay-paddle-ocr"
+                    doc = paddle_engine.recognize_document_streaming(
+                        image,
+                        crop_origin=crop_origin,
+                        on_doc_chunk=on_doc_chunk,
+                        abort_if=abort_if,
+                    )
+                    return doc, "overlay-paddle-ocr"
                 except Exception:
-                    LOGGER.exception("PP-OCRv5 recognition failed; falling back to Windows Native OCR.")
+                    LOGGER.exception("PP-OCRv5 document recognition failed; falling back to Windows Native OCR.")
             else:
                 LOGGER.warning("PP-OCRv5 models or ONNX Runtime unavailable; falling back to Windows Native OCR.")
 
-        text = self._recognize_windows_sync(image)
-        if text and on_chunk is not None and not (abort_if and abort_if()):
-            on_chunk(text)
-        return text, "overlay-windows-ocr"
+        doc = self._recognize_windows_doc_sync(image, crop_origin=crop_origin)
+        if doc and doc.text and on_doc_chunk is not None and not (abort_if and abort_if()):
+            on_doc_chunk(doc)
+        return doc, "overlay-windows-ocr"
+
+    def recognize_image(
+        self,
+        image: Image.Image,
+        on_chunk: Callable[[str], None] | None = None,
+        abort_if: Callable[[], bool] | None = None,
+    ) -> tuple[str | None, str]:
+        """Recognize text using configured OCR engine (PP-OCRv5 default, with Windows OCR fallback)."""
+        doc, method = self.recognize_document(
+            image,
+            crop_origin=(0, 0),
+            on_doc_chunk=(lambda d: on_chunk(d.text)) if on_chunk is not None else None,
+            abort_if=abort_if,
+        )
+        return (doc.text if doc and doc.text else None), method
 
     def capture_image(
         self,
@@ -242,15 +264,27 @@ class ScreenOcrReader:
         text, _ = self.recognize_image(image)
         return text
 
-    def _recognize_windows_sync(self, image: Image.Image) -> str | None:
-        future = asyncio.run_coroutine_threadsafe(self._recognize_windows_async(image), self._loop)
+    def _recognize_windows_doc_sync(
+        self,
+        image: Image.Image,
+        crop_origin: tuple[int, int] = (0, 0),
+    ) -> OcrDocument | None:
+        future = asyncio.run_coroutine_threadsafe(
+            self._recognize_windows_doc_async(image, crop_origin=crop_origin),
+            self._loop,
+        )
         try:
             return future.result(timeout=5.0)
         except Exception:
-            LOGGER.exception("Failed to run Windows OCR future.")
+            LOGGER.exception("Failed to run Windows OCR document future.")
             return None
 
-    async def _recognize_windows_async(self, image: Image.Image) -> str | None:
+    async def _recognize_windows_doc_async(
+        self,
+        image: Image.Image,
+        crop_origin: tuple[int, int] = (0, 0),
+    ) -> OcrDocument | None:
+        offset_x, offset_y = crop_origin
         try:
             imaging, ocr_mod, streams = _load_winrt_modules()
             with self._win_engine_lock:
@@ -260,14 +294,14 @@ class ScreenOcrReader:
                     LOGGER.error("Windows OCR engine could not be created from user profile.")
                     return None
 
-            image = image.convert("RGBA")
-            b, g, r, a = image.split()
+            rgba = image.convert("RGBA")
+            b, g, r, a = rgba.split()
             bgra_image = Image.merge("RGBA", (b, g, r, a))
 
             software_bitmap = imaging.SoftwareBitmap(
                 imaging.BitmapPixelFormat.BGRA8,
-                image.width,
-                image.height,
+                rgba.width,
+                rgba.height,
                 imaging.BitmapAlphaMode.PREMULTIPLIED,
             )
 
@@ -281,12 +315,64 @@ class ScreenOcrReader:
             if not result or not result.lines:
                 return None
 
-            lines = [line.text for line in result.lines]
-            return clean_ocr_text(lines)
+            ocr_lines: list[OcrLine] = []
+            for win_line in result.lines:
+                words = list(win_line.words) if getattr(win_line, "words", None) else []
+                if not words:
+                    if win_line.text.strip():
+                        ocr_lines.append(OcrLine(text=win_line.text))
+                    continue
+                line_chars: list[str] = []
+                line_boxes: list[TextBox] = []
+                min_top = float("inf")
+                max_bottom = 0.0
+                min_left = float("inf")
+                max_right = 0.0
+                for w_idx, word in enumerate(words):
+                    w_text = word.text or ""
+                    if not w_text:
+                        continue
+                    rect = word.bounding_rect
+                    wl = float(rect.x) + offset_x
+                    wt = float(rect.y) + offset_y
+                    wr = wl + max(1.0, float(rect.width))
+                    wb = wt + max(1.0, float(rect.height))
+                    min_left = min(min_left, wl)
+                    min_top = min(min_top, wt)
+                    max_right = max(max_right, wr)
+                    max_bottom = max(max_bottom, wb)
 
+                    if w_idx > 0 and line_chars:
+                        prev_ch = line_chars[-1]
+                        if prev_ch.isascii() and w_text[0].isascii():
+                            line_chars.append(" ")
+                            line_boxes.append(TextBox(line_boxes[-1].right, wt, max(wl, line_boxes[-1].right + 1.0), wb))
+
+                    n = len(w_text)
+                    step = (wr - wl) / float(n)
+                    for k, ch in enumerate(w_text):
+                        line_chars.append(ch)
+                        line_boxes.append(TextBox(wl + k * step, wt, wl + (k + 1) * step, wb))
+
+                if line_chars and min_top < float("inf"):
+                    ocr_lines.append(
+                        OcrLine(
+                            text="".join(line_chars),
+                            v_bounds=(int(min_top - offset_y), int(max_bottom - offset_y)),
+                            h_bounds=(int(min_left - offset_x), int(max_right - offset_x)),
+                            char_boxes=line_boxes,
+                        )
+                    )
+
+            doc = join_ocr_lines_with_boxes(ocr_lines)
+            return doc if doc.text else None
         except Exception:
-            LOGGER.exception("Error during Windows Native OCR async execution.")
+            LOGGER.exception("Error during Windows Native OCR document execution.")
             return None
+
+    def _recognize_windows_sync(self, image: Image.Image) -> str | None:
+        doc = self._recognize_windows_doc_sync(image)
+        return doc.text if doc and doc.text else None
 
 
 def clean_ocr_text(lines: list[str]) -> str:
