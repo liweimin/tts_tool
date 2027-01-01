@@ -34,7 +34,7 @@
 
 ## 构建 Paddle 版
 
-默认应用 ID 为 `com.liweimin.ttsreader.paddle`（`versionCode = 15`，`versionName = 0.3.9-paddle`）。使用 JDK 17、Gradle 8.9 和 Android SDK 35，在 `android/` 下运行。
+默认应用 ID 为 `com.liweimin.ttsreader.paddle`（`versionCode = 16`，`versionName = 0.3.10-paddle`）。使用 JDK 17、Gradle 8.9 和 Android SDK 35，在 `android/` 下运行。
 
 ```text
 gradle testDebugUnitTest assembleRelease -PabiFilter=arm64 --no-daemon

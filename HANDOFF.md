@@ -80,10 +80,10 @@
 
 ---
 
-# 二、Android 客户端交接说明（v0.3.9-paddle）
+# 二、Android 客户端交接说明（v0.3.10-paddle）
 
 ## 1. 当前版本与定位
-- 版本：**AI朗读 Paddle `0.3.9-paddle`**（`versionCode = 15`，应用 ID `com.liweimin.ttsreader.paddle`，纯 ARM64 Release 包约 `46.32 MiB`）。
+- 版本：**AI朗读 Paddle `0.3.10-paddle`**（`versionCode = 16`，应用 ID `com.liweimin.ttsreader.paddle`，纯 ARM64 Release 包约 `46.4 MiB`）。
 - 产品定位：**极简单功能**——「贴边小耳片（默认左侧 56% 高度）轻点自动截取中间 80% 屏幕 → PP-OCRv5 两段式极速离线识字 + 段落级中英精准翻译 + 52 字短首片抢跑 + 后半屏并行预合成 → 零干扰 1:1 静止画面短句高亮跟读（朗读时零顶部文字按钮且防暗屏/防锁屏；点亮句暂停浮现顶部小齿轮展开 `0.9x/1.2x/1.5x` 与 `框选`；点他句跳读连播；轻往上滑、侧滑返回或点耳片停止）」，支持与音乐软件同时混音播放，以及锁屏后保留耳片、主动点击原地 1 秒续期。
 - 已移除所有不稳定或冗余入口：无障碍服务、划词菜单、剪贴板朗读、系统分享接收、下拉磁贴、首页历史记录、旧版 ML Kit 识别源码；用户亦明确不需要选框内长按复制。
 
@@ -95,7 +95,7 @@
 - `service/RegionOverlayController.kt` & `ui/RegionSelectionLayout.kt`：全屏静止跟读浮层与自由框选遮罩（移除 `FLAG_FULLSCREEN`，API 30+ 设 `fitInsetsTypes = 0` + `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS`，1:1 像素锁死消除抖动）；朗读与准备期自动开启 `FLAG_KEEP_SCREEN_ON` 防暗屏锁屏，暂停或退出后立刻释放；朗读态零文字零按钮干扰，暂停态顶部居中显示 `40dp` 矢量圆齿轮图标，点开展开 `0.9x | 1.2x | 1.5x | 框选` 极简胶囊，支持**屏幕任意处轻往上滑（留在原软件方便翻页）**/置顶耳片/侧滑返回退出与 `CLOCK_TICK` 轻震动反馈。
 - `core/ReadHighlightModels.kt` & `core/ReadHighlightAligner.kt`：纯 Kotlin 短句切分、CTC 逐字符坐标对齐、可点读短句模型（`InteractiveClause`）、Edge-TTS `WordBoundary` 毫秒级 `startMs/endMs` 精确对齐、无边界权重估算兜底与英译中逐句坐标映射。
 - `paddle/java/.../ImageOcrHelper.kt` & `PaddleOcrPostProcessor.kt` & `core/OcrTextFormatter.kt`：ONNX Runtime（2 线程大核友好配置、`det=736`、`rec` 紧贴 32px 对齐）运行 `PP-OCRv5_mobile`，输出真实 `inkHorizontalBounds` 与 `< 0.3ms` 原图字重密度（`inkDensity`）；`OcrTextFormatter` 借鉴 `Umi-OCR` 段落解析骨架，融合**同字号行中心步进（Line Pitch）**、**列/气泡局部右边界物理放不下定律**、**加粗字重/字号**与**轻语义特征**统一综合判定自然段与标题，并在 1:1 字符坐标掩码下剥离裸网址、Markdown 符号、纯分隔线、Emoji/装饰图标与 AI 上角标；两段式流水线自动顺延至句末/段末安全切分。
-- `service/TtsPlaybackService.kt` & `core/TextChunker.kt` & `core/AudioPlaybackManager.kt` & `core/EdgeTtsClient.kt` & `core/TextTranslator.kt`：110 字内单片抢跑 + `< 24` 字防孤儿尾巴合并 + 动态追加分片播放器（`synthesisMutex` 严格串行排队预合成，消除双线并发撞微软限流；等待期点句 0ms 唤醒跳转）+ `EdgeTtsClient` 首包/总硬超时（移除 20s 心跳与废弃旧端点，首片 `3.2s + 2.8s` 换连接抢救，超时即切本屏本地，下一屏立即重新优先试探微软不锁死多屏冷却）+ `speakLocalClausesQueued`（本地自带语音按短句 `QUEUE_ADD` + `onStart` 精准高亮同步）+ 「点亮句暂停/继续 + 点他句跳读连播」+ 5 分钟暂停自动清理 + `ConnectivityManager` 无网 0ms 秒切离线 TTS + `AudioFocusMode.MIX` 混音与独立音量 + 段落级中英智能翻译。
+- `service/TtsPlaybackService.kt` & `core/TextChunker.kt` & `core/AudioPlaybackManager.kt` & `core/EdgeTtsClient.kt` & `core/TextTranslator.kt`：110 字内单片抢跑 + `< 24` 字防孤儿尾巴合并 + 动态追加分片播放器（`synthesisMutex` 严格串行排队预合成）+ `EdgeTtsClient` IPv4 优先 DNS、首片 `2.5s` 慢连接双路竞速（`5.5s` 双路首包总上限）、来流后 `2.5s` 活跃保活（`10s` 总上限）与 `open / firstAudio / total` 分阶段日志 + 暂停切倍速 `MediaPlayer` 本地 0ms 变速（免清缓存重连，下一屏自动微软原生新倍速）+ 设置页试听降级 Toast 与实时状态 + `speakLocalClausesQueued`（本地自带语音按短句 `QUEUE_ADD` + `onStart` 精准高亮同步）+ 「点亮句暂停/继续 + 点他句跳读连播」+ 5 分钟暂停自动清理 + `ConnectivityManager` 无网 0ms 秒切离线 TTS + `AudioFocusMode.MIX` 混音与独立音量 + 段落级中英智能翻译。
 - `ui/MainActivity.kt` & `ui/XiaomiPermissionHelper.kt`：3 标签极简界面（`朗读台` / `设置` / `日志`），授权 `MediaProjection` 后自动 `moveTaskToBack(true)` 返回桌面。
 
 ## 3. AI 接手防踩坑清单（重要）
@@ -117,7 +117,7 @@
 - CI 构建：GitHub Actions `.github/workflows/android-apk.yml` 默认构建纯 ARM64 包并输出 `tts-reader-android.apk`。
 
 ## 5. 最近真机与模拟器验证记录
-- **REDMI Turbo 5（HyperOS）真机**：连续 `MediaProjection` 截屏零弹窗、OCR 首段 `~0.35s`（`det 110~138ms + stage1 rec 220~320ms`）、全屏 300 字 `~1.7s`；`v0.3.6-paddle` 已真机覆盖安装验证通过（解决了静止/LTPO 屏截屏超时、防锁屏/防暗屏、零干扰界面与暂停小齿轮、英译中首句漏翻等问题）。
+- **REDMI Turbo 5（HyperOS）真机**：连续 `MediaProjection` 截屏零弹窗、OCR 首段 `~0.35s`（`det 110~138ms + stage1 rec 220~320ms`）、全屏 300 字 `~1.7s`；`v0.3.10-paddle` 已真机验证通过（连续 18 次合成 100% 微软人声零降级、暂停切 `0.90x` 本地 0ms 无缝续播零重连、`open / firstAudio / total` 分阶段耗时日志清晰可读）。
 - **Android 15（API 35）模拟器端到端验收（`v0.3.7-paddle`）**：
   - 45 项自动化用例（20 项核心单测 + 8 大类 25 项排版/过滤 A/B 对比测试：`v0.3.6` 通过 `11/25 (44%)` → `v0.3.7` 通过 `25/25 (100%)`）全绿通过；
   - 在 Chrome 渲染的多场景中文测试页上同屏实拍对比 `v0.3.6` vs `v0.3.7`：实测跨 3 行含 2 字尾行整句合为 1 个高亮块不断气、同字号加粗二级小标题与正文首句彻底分离、裸网址 `https://...` 与 `----` 分隔线完全跳过、右侧窄聊天气泡跨行连读，且顶部出现 Chrome 小字弹窗时大字正文步进不受污染；
@@ -127,7 +127,8 @@
 
 > 设计约束：所有优化均需延续「极简、零干扰、轻快省电、不堆砌常驻按钮」原则，按真机日常体验反馈逐步叠加，切勿盲目一次全上。
 
-### 已在 `v0.3.4` ~ `v0.3.9-paddle` 落地（已毕业）
+### 已在 `v0.3.4` ~ `v0.3.10-paddle` 落地（已毕业）
+- ~~首片 `2.5s` 慢连接双路竞速（`5.5s` 双路止损）+ 来流后 `2.5s` 活跃保活不断流 + IPv4 优先 DNS + `open / firstAudio / total` 分阶段耗时日志 + 暂停切倍速本地 0ms 原生变速（免清缓存重连）+ 设置页试听降级提示~~
 - ~~晚高峰首包超时调优（`3.2s + 2.8s`）+ 取消多屏冷却锁死（每屏优先恢复微软人声）+ 首段 110 字单片防 20 字孤儿尾巴 + 本地自带语音按句入队 `onStart` 精准高亮同步~~
 - ~~Edge-TTS 串行防并发限流 + 首包/总硬超时彻底掐断僵尸连接 + 超时秒切本地 + 下屏自动切回微软 + 等待期点句秒跳转~~
 - ~~统一版面几何 + 字重 + 轻语义自然段重组引擎（同字号行中心步进、列/气泡局部右边界物理放不下定律、原图加粗字重识别、两段式句末顺延、高亮防孤儿尾巴）~~

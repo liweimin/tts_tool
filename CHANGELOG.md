@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [Android 0.3.10-paddle] - 2027-01-01
+
+### Fixed & Improved
+- **首片慢连接双路竞速（Hedged Request）+ 来流活跃保活，消除慢网误杀**：
+  - [EdgeTtsClient.kt](android/app/src/main/java/com/liweimin/ttsreader/core/EdgeTtsClient.kt) 将首片由“3.2s 掐断重连 + 2.8s 倒挂重试”升级为“2.5s 无首包时保留主路并并发拉起备用新连接竞速，谁先吐音用谁并立即取消另一路，双路 5.5s 果断止损”；
+  - 一旦收到首包音频，撤掉 3.8s/4.5s 整片硬超时，切换为「每 2.5s 有新音频字节即保活（总上限 10s）」，彻底杜绝正在下载 MP3 被强行掐断；
+  - 新增 **IPv4 优先 DNS**（保留 IPv6 兜底）以及 **`open / firstAudio / total` 分阶段耗时日志**。
+- **暂停切倍速改为本地 0ms 原生变速，保留缓存零重连**：
+  - [AudioPlaybackManager.kt](android/app/src/main/java/com/liweimin/ttsreader/core/AudioPlaybackManager.kt) 与 [TtsPlaybackService.kt](android/app/src/main/java/com/liweimin/ttsreader/service/TtsPlaybackService.kt) 支持按 `targetRate / synthesizedRate` 在当前已缓存微软 MP3 上直接本地 `PlaybackParams.setSpeed()` 0ms 续播，并按倍速自动换算高亮事件调度间隔；不再清空当前屏缓存与重新联网，下一屏起自动按新语速由微软原生合成。
+- **设置页音色试听实时状态与降级提示**：
+  - [TtsPlaybackService.kt](android/app/src/main/java/com/liweimin/ttsreader/service/TtsPlaybackService.kt) 与 [MainActivity.kt](android/app/src/main/java/com/liweimin/ttsreader/ui/MainActivity.kt) 在音色试听超时或无网降级本地语音时弹出 Toast 并在设置页音色列表上方显示实时状态，不再误导用户以为切换音色失效。
+- **本地 WebSocket 端到端测试套件**：
+  - 新增 [EdgeTtsE2ETest.kt](android/app/src/test/java/com/liweimin/ttsreader/core/EdgeTtsE2ETest.kt)（9 项真实本地 RFC 6455 WebSocket 端到端用例），Android 自动化测试扩展至 33 项全绿通过。
+
 ## [0.8.1] - 2026-12-23
 
 ### Improved

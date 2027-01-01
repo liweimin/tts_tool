@@ -262,6 +262,7 @@ private fun TtsReaderMainScreen(
 
                 1 -> SettingsTab(
                     settings = settings,
+                    playbackState = playbackState,
                     permissionRefreshTick = permissionRefreshTick,
                     settingsRepository = settingsRepository,
                     onTestVoice = {
@@ -533,6 +534,7 @@ private fun HomeOrbTab(
 @Composable
 private fun SettingsTab(
     settings: UserSettings,
+    playbackState: PlaybackUiState,
     permissionRefreshTick: Int,
     settingsRepository: SettingsRepository,
     onTestVoice: () -> Unit,
@@ -636,6 +638,18 @@ private fun SettingsTab(
                     ) {
                         Text("试听当前音色", fontSize = 12.sp)
                     }
+                }
+                if (playbackState.phase != PlaybackPhase.IDLE) {
+                    val isFallback = playbackState.statusText.contains("超时") ||
+                        playbackState.statusText.contains("本地") ||
+                        playbackState.statusText.contains("离线") ||
+                        playbackState.statusText.contains("无网")
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = if (isFallback) "⚠ ${playbackState.statusText}" else "● ${playbackState.statusText}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isFallback) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                    )
                 }
                 Spacer(Modifier.height(6.dp))
                 VoiceCatalog.options.forEach { voice ->

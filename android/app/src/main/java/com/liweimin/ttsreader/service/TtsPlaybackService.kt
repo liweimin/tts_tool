@@ -10,7 +10,10 @@ import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -46,6 +49,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -62,6 +66,7 @@ import java.util.concurrent.atomic.AtomicLong
 class TtsPlaybackService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var settingsRepository: SettingsRepository
     private lateinit var audioPlayer: AudioPlaybackManager
 
@@ -92,6 +97,9 @@ class TtsPlaybackService : Service() {
 
     @Volatile
     private var activeDynamicPlaylist: DynamicPlaylist? = null
+
+    @Volatile
+    private var activeMp3SynthesizedRate: Float = 1.0f
 
     private data class JumpRequest(
         val globalClauseIndex: Int,
@@ -190,7 +198,7 @@ class TtsPlaybackService : Service() {
                                 isFirstChunk = isFirstChunk,
                             )
                             EdgeTtsClient.recordScreenSuccess()
-                            SynthesizedChunk(res.mp3Bytes, res.wordBoundaries)
+                            SynthesizedChunk(res.mp3Bytes, res.wordBoundaries, synthesizedRate = speechRate)
                         }
                     }
                 } catch (e: CancellationException) {
@@ -313,6 +321,7 @@ class TtsPlaybackService : Service() {
     private data class SynthesizedChunk(
         val mp3Bytes: ByteArray?,
         val wordBoundaries: List<WordTiming>,
+        val synthesizedRate: Float = 1.0f,
     )
 
     private fun startBitmapOcrPipeline(request: PendingOcrRequest, sourceLabel: String) {
@@ -631,6 +640,11 @@ class TtsPlaybackService : Service() {
 
             val mp3Bytes = synthesized?.mp3Bytes
             if (mp3Bytes != null) {
+                activeMp3SynthesizedRate = synthesized.synthesizedRate
+                val relativeSpeed = AudioPlaybackManager.computeRelativePlaybackSpeed(
+                    targetRate = latestSettings.speechRate,
+                    synthesizedRate = synthesized.synthesizedRate,
+                )
                 PlaybackStateStore.updateState {
                     it.copy(
                         phase = PlaybackPhase.SPEAKING,
@@ -644,6 +658,7 @@ class TtsPlaybackService : Service() {
                     audioPlayer.playMp3Bytes(
                         mp3Bytes = mp3Bytes,
                         volume = latestSettings.speechVolume,
+                        playbackSpeed = relativeSpeed,
                         startCueIndex = startClauseLocalIdx,
                         singleCueOnly = false,
                         buildTimeline = if (hasClauses) {
@@ -871,10 +886,14 @@ class TtsPlaybackService : Service() {
             activeGlobalClauses = flatInteractive
             PlaybackStateStore.updateInteractiveClauses(flatInteractive)
 
+            val isVoiceAudition = sourceLabel == "音色试听"
             val edgeAllowedByHealth = EdgeTtsClient.shouldUseEdgeNow()
             val useEdgeEngine = settings.engine == TtsEngineType.EDGE && online && edgeAllowedByHealth
             if (settings.engine == TtsEngineType.EDGE && !online) {
                 AppLogger.i(TAG, "No active internet connection detected; switching immediately to local offline TTS.")
+                if (isVoiceAudition) {
+                    showShortToast("当前无网，已使用手机本地音色试听")
+                }
             } else if (settings.engine == TtsEngineType.EDGE && !edgeAllowedByHealth) {
                 AppLogger.i(
                     TAG,
@@ -885,7 +904,12 @@ class TtsPlaybackService : Service() {
             PlaybackStateStore.updateState {
                 it.copy(
                     phase = PlaybackPhase.PREPARING,
-                    statusText = if (useEdgeEngine) "正在合成语音…" else "离线直读准备中…",
+                    statusText = when {
+                        useEdgeEngine && isVoiceAudition -> "正在连接微软音色试听…"
+                        useEdgeEngine -> "正在合成语音…"
+                        !online && isVoiceAudition -> "无网 · 本地音色试听"
+                        else -> "离线直读准备中…"
+                    },
                     spokenText = processed,
                     wasTranslated = wasTranslated,
                     currentChunk = 1,
@@ -910,6 +934,7 @@ class TtsPlaybackService : Service() {
                 settings = settings,
                 useEdgeEngine = useEdgeEngine,
                 requestBoundaries = activeDoc != null,
+                isVoiceAudition = isVoiceAudition,
             )
 
             if (isGenActive(gen)) {
@@ -945,9 +970,11 @@ class TtsPlaybackService : Service() {
         settings: UserSettings,
         useEdgeEngine: Boolean,
         requestBoundaries: Boolean,
+        isVoiceAudition: Boolean = false,
     ) {
         val cacheLock = Any()
         val synthesisJobs = arrayOfNulls<CompletableDeferred<SynthesizedChunk>>(chunks.size)
+        val auditionFallbackNotified = AtomicBoolean(false)
 
         fun getOrStartSynthesis(idx: Int): CompletableDeferred<SynthesizedChunk> {
             synchronized(cacheLock) {
@@ -967,13 +994,16 @@ class TtsPlaybackService : Service() {
                                 isFirstChunk = (idx == 0),
                             )
                             EdgeTtsClient.recordScreenSuccess()
-                            SynthesizedChunk(res.mp3Bytes, res.wordBoundaries)
+                            SynthesizedChunk(res.mp3Bytes, res.wordBoundaries, synthesizedRate = settings.speechRate)
                         }
                     } catch (e: CancellationException) {
                         deferred.cancel(e)
                         throw e
                     } catch (e: Exception) {
                         AppLogger.w(TAG, "Edge-TTS failed on chunk ${idx + 1}, will fallback to local TTS", e)
+                        if (isVoiceAudition && isGenActive(gen) && auditionFallbackNotified.compareAndSet(false, true)) {
+                            showShortToast("微软语音超时，当前为手机本地音色")
+                        }
                         SynthesizedChunk(null, emptyList())
                     }
                     deferred.complete(result)
@@ -1028,11 +1058,16 @@ class TtsPlaybackService : Service() {
 
             val mp3Bytes = synthesized?.mp3Bytes
             if (mp3Bytes != null) {
+                activeMp3SynthesizedRate = synthesized.synthesizedRate
+                val relativeSpeed = AudioPlaybackManager.computeRelativePlaybackSpeed(
+                    targetRate = latestSettings.speechRate,
+                    synthesizedRate = synthesized.synthesizedRate,
+                )
                 if (!singleClauseOnly) {
                     PlaybackStateStore.updateState {
                         it.copy(
                             phase = PlaybackPhase.SPEAKING,
-                            statusText = "正在朗读 ($progress)",
+                            statusText = if (isVoiceAudition) "微软音色试听中 ($progress)" else "正在朗读 ($progress)",
                             currentChunk = currentChunkIdx + 1,
                             totalChunks = chunks.size,
                         )
@@ -1043,6 +1078,7 @@ class TtsPlaybackService : Service() {
                     audioPlayer.playMp3Bytes(
                         mp3Bytes = mp3Bytes,
                         volume = latestSettings.speechVolume,
+                        playbackSpeed = relativeSpeed,
                         startCueIndex = startClauseLocalIdx,
                         singleCueOnly = singleClauseOnly,
                         buildTimeline = if (hasClauses) {
@@ -1106,6 +1142,12 @@ class TtsPlaybackService : Service() {
                     continue
                 }
             } else {
+                val fallbackLabel = when {
+                    settings.engine == TtsEngineType.LOCAL -> "本地朗读中"
+                    isVoiceAudition && useEdgeEngine -> "微软超时 · 本地音色"
+                    isVoiceAudition -> "无网 · 本地音色"
+                    else -> "离线直读"
+                }
                 val localResult = playLocalChunkRange(
                     gen = gen,
                     chunkText = chunk.text,
@@ -1115,7 +1157,7 @@ class TtsPlaybackService : Service() {
                     progress = progress,
                     currentChunk = currentChunkIdx + 1,
                     totalChunks = chunks.size,
-                    labelPrefix = if (settings.engine == TtsEngineType.LOCAL) "本地朗读中" else "离线直读",
+                    labelPrefix = fallbackLabel,
                 )
                 if (localResult == AudioPlaybackManager.Mp3PlayResult.INTERRUPTED_FOR_JUMP) {
                     startClauseLocalIdx = 0
@@ -1326,16 +1368,19 @@ class TtsPlaybackService : Service() {
         pausedFlow.value = false
         currentActiveClauseIndex = globalClauseIndex
         PlaybackStateStore.updateHighlightBoxes(clauses[globalClauseIndex].boxes)
-        PlaybackStateStore.updateState {
-            it.copy(
-                phase = PlaybackPhase.SPEAKING,
-                statusText = statusBeforePause.ifBlank { "正在朗读" },
-            )
+        val soughtInPlace = audioPlayer.seekToCueContinuous(globalClauseIndex)
+        if (soughtInPlace || phase != PlaybackPhase.PREPARING) {
+            PlaybackStateStore.updateState {
+                it.copy(
+                    phase = PlaybackPhase.SPEAKING,
+                    statusText = statusBeforePause.ifBlank { "正在朗读" },
+                )
+            }
         }
-        if (!audioPlayer.seekToCueContinuous(globalClauseIndex)) {
+        if (!soughtInPlace) {
             requestJump(globalClauseIndex, continuous = true)
         }
-        AppLogger.i(TAG, "Tap-to-read continuous -> clause #$globalClauseIndex (from phase=$phase)")
+        AppLogger.i(TAG, "Tap-to-read continuous -> clause #$globalClauseIndex (from phase=$phase, inPlace=$soughtInPlace)")
     }
 
     private fun requestJump(globalClauseIndex: Int, continuous: Boolean) {
@@ -1379,9 +1424,9 @@ class TtsPlaybackService : Service() {
 
     /**
      * 暂停态齿轮面板切换语速（0.9x / 1.2x / 1.5x）：
-     * 1. 立即保存为新的默认语速；
-     * 2. 清空当前屏幕旧语速音频缓存，确保当前这一屏就立刻按新语速原生合成发声；
-     * 3. 立即从当前暂停的这一句自动恢复继续朗读（少点一次，丝滑衔接）。
+     * 1. 立即保存为新的默认语速（下一屏起继续由微软云端按新语速原生合成）；
+     * 2. 当前屏若正在播放/暂停微软 MP3，直接通过 MediaPlayer 本地倍速 0ms 生效，保留已缓存分片、不清空缓存、不重新联网；
+     * 3. 当前屏若为本地离线语音，直接按新语速从当前暂停句续读。
      */
     private fun handleSetSpeechRateAndResume(newRate: Float) {
         val clamped = newRate.coerceIn(0.6f, 2.0f)
@@ -1398,8 +1443,6 @@ class TtsPlaybackService : Service() {
         val rateChanged = kotlin.math.abs(oldRate - clamped) >= 0.01f
 
         cancelPauseTimeout()
-        lastAuditionedClauseIndex = -1
-        pausedFlow.value = false
 
         if (!rateChanged) {
             if (phase == PlaybackPhase.PAUSED) {
@@ -1408,24 +1451,53 @@ class TtsPlaybackService : Service() {
             return
         }
 
-        val playlist = activeDynamicPlaylist
-        if (playlist != null) {
-            playlist.invalidateSynthesisCache()
-            PlaybackStateStore.updateState {
-                it.copy(phase = PlaybackPhase.PREPARING, statusText = "切换语速 ${clamped}x…")
+        if (audioPlayer.hasActiveMp3()) {
+            val relativeSpeed = AudioPlaybackManager.computeRelativePlaybackSpeed(
+                targetRate = clamped,
+                synthesizedRate = activeMp3SynthesizedRate,
+            )
+            audioPlayer.setPlaybackSpeed(relativeSpeed)
+            if (phase == PlaybackPhase.PAUSED) {
+                togglePausePlayback()
             }
+            AppLogger.i(
+                TAG,
+                String.format(
+                    Locale.US,
+                    "Speech rate switched to %.2fx locally (ratio=%.2fx on cached %.2fx MP3, zero reconnect).",
+                    clamped,
+                    relativeSpeed,
+                    activeMp3SynthesizedRate,
+                ),
+            )
+            return
+        }
+
+        // 本地离线语音分支：无需重连微软，直接按新语速从当前句续播
+        if (phase == PlaybackPhase.PAUSED) {
+            togglePausePlayback()
+            AppLogger.i(TAG, "Speech rate switched to ${clamped}x on local TTS; resuming from clause #$resumeClauseIdx.")
+        } else {
+            lastAuditionedClauseIndex = -1
+            pausedFlow.value = false
             if (activeGlobalClauses.isNotEmpty()) {
                 currentActiveClauseIndex = resumeClauseIdx
                 PlaybackStateStore.updateHighlightBoxes(activeGlobalClauses[resumeClauseIdx].boxes)
                 requestJump(resumeClauseIdx, continuous = true)
             } else {
                 signalCommand()
-                audioPlayer.interruptCurrentChunkForJump()
                 audioPlayer.interruptLocalTts()
             }
-            AppLogger.i(TAG, "Speech rate switched to ${clamped}x; cleared cache & resuming from clause #$resumeClauseIdx.")
-        } else if (phase == PlaybackPhase.PAUSED) {
-            togglePausePlayback()
+            AppLogger.i(TAG, "Speech rate switched to ${clamped}x on active local TTS; restarting from clause #$resumeClauseIdx.")
+        }
+    }
+
+    private fun showShortToast(message: String) {
+        mainHandler.post {
+            try {
+                Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -1436,6 +1508,7 @@ class TtsPlaybackService : Service() {
         pendingJump = null
         activeGlobalClauses = emptyList()
         activeDynamicPlaylist = null
+        activeMp3SynthesizedRate = 1.0f
     }
 
     private fun trimAndCapDocument(doc: OcrDocument, maxChars: Int): OcrDocument {

@@ -33,6 +33,22 @@ class AudioPlaybackManager(private val context: Context) {
 
     companion object {
         private const val TAG = "AudioPlayer"
+
+        internal fun computeRelativePlaybackSpeed(targetRate: Float, synthesizedRate: Float): Float {
+            val safeTarget = targetRate.coerceIn(0.6f, 2.0f)
+            val safeBase = synthesizedRate.coerceIn(0.6f, 2.0f)
+            return (safeTarget / safeBase).coerceIn(0.5f, 2.0f)
+        }
+
+        internal fun computeHighlightWallDelayMs(
+            mediaDeltaMs: Long,
+            playbackSpeed: Float,
+            minMs: Long = 25L,
+            maxMs: Long = 4_000L,
+        ): Long {
+            val safeSpeed = playbackSpeed.coerceIn(0.5f, 2.0f)
+            return (mediaDeltaMs.coerceAtLeast(0L) / safeSpeed).toLong().coerceIn(minMs, maxMs)
+        }
     }
 
     enum class LocalTtsResult {
@@ -55,6 +71,9 @@ class AudioPlaybackManager(private val context: Context) {
 
     @Volatile
     private var currentVolume: Float = 0.90f
+
+    @Volatile
+    private var currentPlaybackSpeed: Float = 1.0f
 
     @Volatile
     private var paused: Boolean = false
@@ -216,6 +235,53 @@ class AudioPlaybackManager(private val context: Context) {
         }
     }
 
+    fun hasActiveMp3(): Boolean = synchronized(playerLock) { mediaPlayer != null }
+
+    /**
+     * 更新当前 MP3 播放器的本地播放倍速（相对该片合成时语速的倍率）：
+     * - 若正在播放中，立即生效并重新计算高亮调度间隔；
+     * - 若处于暂停态，仅记录目标倍速，待 resume()/seek 时再施加，避免 Android MediaPlayer.setPlaybackParams 在暂停态误触发自动播放。
+     */
+    fun setPlaybackSpeed(speed: Float): Boolean {
+        val clamped = speed.coerceIn(0.5f, 2.0f)
+        var reschedulePlayer: MediaPlayer? = null
+        var rescheduleCues: List<TimedHighlightCue> = emptyList()
+        var rescheduleCb: ((TimedHighlightCue) -> Unit)? = null
+
+        val hasPlayer = synchronized(playerLock) {
+            currentPlaybackSpeed = clamped
+            val mp = mediaPlayer ?: return false
+            if (!paused && runCatching { mp.isPlaying }.getOrDefault(false)) {
+                applyPlaybackSpeedLocked(mp, clamped)
+                if (activeCuePlayer === mp && activeCues.isNotEmpty() && activeCueCallback != null) {
+                    reschedulePlayer = mp
+                    rescheduleCues = activeCues
+                    rescheduleCb = activeCueCallback
+                }
+            }
+            true
+        }
+
+        val p = reschedulePlayer
+        val cb = rescheduleCb
+        if (p != null && cb != null) {
+            startEventDrivenCueScheduler(p, rescheduleCues, cb)
+        }
+        return hasPlayer
+    }
+
+    private fun applyPlaybackSpeedLocked(player: MediaPlayer, speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.0f)
+        runCatching {
+            val params = player.playbackParams
+            if (kotlin.math.abs(params.speed - clamped) >= 0.005f) {
+                player.playbackParams = params.setSpeed(clamped)
+            }
+        }.onFailure { e ->
+            AppLogger.w(TAG, "Failed to apply MediaPlayer playback speed=${clamped}x", e)
+        }
+    }
+
     fun pause(): Boolean {
         synchronized(playerLock) {
             val mp = mediaPlayer ?: return false
@@ -248,6 +314,7 @@ class AudioPlaybackManager(private val context: Context) {
                 activeSingleAuditionCue = null
                 if (paused || !mp.isPlaying) {
                     mp.start()
+                    applyPlaybackSpeedLocked(mp, currentPlaybackSpeed)
                     paused = false
                     if (activeCuePlayer === mp && activeCues.isNotEmpty() && activeCueCallback != null) {
                         resumePlayer = mp
@@ -293,6 +360,7 @@ class AudioPlaybackManager(private val context: Context) {
                 if (!mp.isPlaying) {
                     mp.start()
                 }
+                applyPlaybackSpeedLocked(mp, currentPlaybackSpeed)
                 targetPlayer = mp
                 targetCues = activeCues
                 targetCb = activeCueCallback
@@ -335,6 +403,7 @@ class AudioPlaybackManager(private val context: Context) {
                 if (!mp.isPlaying) {
                     mp.start()
                 }
+                applyPlaybackSpeedLocked(mp, currentPlaybackSpeed)
                 targetPlayer = mp
                 targetCue = cue
                 cueCb = activeCueCallback
@@ -370,6 +439,7 @@ class AudioPlaybackManager(private val context: Context) {
                 if (!mp.isPlaying) {
                     mp.start()
                 }
+                applyPlaybackSpeedLocked(mp, currentPlaybackSpeed)
                 targetPlayer = mp
                 targetCues = activeCues
                 targetCb = activeCueCallback
@@ -453,6 +523,7 @@ class AudioPlaybackManager(private val context: Context) {
     suspend fun playMp3Bytes(
         mp3Bytes: ByteArray,
         volume: Float,
+        playbackSpeed: Float = 1.0f,
         startCueIndex: Int = 0,
         singleCueOnly: Boolean = false,
         buildTimeline: ((durationMs: Long) -> List<TimedHighlightCue>)? = null,
@@ -460,6 +531,7 @@ class AudioPlaybackManager(private val context: Context) {
         onSingleAuditionFinished: ((TimedHighlightCue) -> Unit)? = null,
     ): Mp3PlayResult = withContext(Dispatchers.IO) {
         currentVolume = volume.coerceIn(0.05f, 1.0f)
+        val initialSpeed = playbackSpeed.coerceIn(0.5f, 2.0f)
         val cacheDir = File(context.cacheDir, "tts_audio").apply { if (!exists()) mkdirs() }
         val tempFile = File(cacheDir, "chunk_${System.nanoTime()}.mp3")
         tempFile.writeBytes(mp3Bytes)
@@ -472,6 +544,7 @@ class AudioPlaybackManager(private val context: Context) {
                     mediaPlayer = mp
                     currentTempFile = tempFile
                     activePlayCont = cont
+                    currentPlaybackSpeed = initialSpeed
                     paused = false
                     activeSingleAuditionCue = null
                 }
@@ -493,11 +566,13 @@ class AudioPlaybackManager(private val context: Context) {
 
                         val startContinuous: Boolean
                         val auditionCue: TimedHighlightCue?
+                        val speedToApply: Float
                         synchronized(playerLock) {
                             activeCuePlayer = player
                             activeCues = cues
                             activeCueCallback = onCueChanged
                             activeAuditionFinishedCallback = onSingleAuditionFinished
+                            speedToApply = currentPlaybackSpeed
                             if (singleCueOnly && initialCue != null) {
                                 activeSingleAuditionCue = initialCue
                                 auditionCue = initialCue
@@ -514,6 +589,7 @@ class AudioPlaybackManager(private val context: Context) {
                                 runCatching { player.seekTo(auditionCue.startMs.toInt()) }
                             }
                             player.start()
+                            synchronized(playerLock) { applyPlaybackSpeedLocked(player, speedToApply) }
                             onCueChanged?.let { cb -> mainHandler.post { cb(auditionCue) } }
                             startSingleAuditionStopScheduler(player, auditionCue, onSingleAuditionFinished)
                         } else if (startContinuous) {
@@ -521,6 +597,7 @@ class AudioPlaybackManager(private val context: Context) {
                                 runCatching { player.seekTo(initialCue.startMs.toInt()) }
                             }
                             player.start()
+                            synchronized(playerLock) { applyPlaybackSpeedLocked(player, speedToApply) }
                             if (cues.isNotEmpty() && onCueChanged != null) {
                                 initialCue?.let { cue -> mainHandler.post { onCueChanged(cue) } }
                                 startEventDrivenCueScheduler(player, cues, onCueChanged)
@@ -603,7 +680,7 @@ class AudioPlaybackManager(private val context: Context) {
         }
     }
 
-    /** 事件驱动顺序跟读调度器（零高频轮询、实时音频时钟防漂移）。 */
+    /** 事件驱动顺序跟读调度器（零高频轮询、实时音频时钟防漂移，自动适配本地倍速）。 */
     private fun startEventDrivenCueScheduler(
         player: MediaPlayer,
         cues: List<TimedHighlightCue>,
@@ -637,7 +714,12 @@ class AudioPlaybackManager(private val context: Context) {
 
                 val nextIdx = currentIdx + 1
                 if (nextIdx < cues.size) {
-                    val delayMs = (cues[nextIdx].startMs - posMs).coerceIn(30L, 4_000L)
+                    val delayMs = computeHighlightWallDelayMs(
+                        mediaDeltaMs = cues[nextIdx].startMs - posMs,
+                        playbackSpeed = currentPlaybackSpeed,
+                        minMs = 25L,
+                        maxMs = 4_000L,
+                    )
                     mainHandler.postDelayed(this, delayMs)
                 }
             }
@@ -679,12 +761,23 @@ class AudioPlaybackManager(private val context: Context) {
                         onFinished?.invoke(cue)
                     }
                 } else {
-                    mainHandler.postDelayed(this, remaining.coerceIn(20L, 1_500L))
+                    val wallDelay = computeHighlightWallDelayMs(
+                        mediaDeltaMs = remaining,
+                        playbackSpeed = currentPlaybackSpeed,
+                        minMs = 20L,
+                        maxMs = 1_500L,
+                    )
+                    mainHandler.postDelayed(this, wallDelay)
                 }
             }
         }
         activeAuditionRunnable = stopTick
-        val initialDelay = (cue.endMs - cue.startMs).coerceIn(40L, 1_500L)
+        val initialDelay = computeHighlightWallDelayMs(
+            mediaDeltaMs = cue.endMs - cue.startMs,
+            playbackSpeed = currentPlaybackSpeed,
+            minMs = 40L,
+            maxMs = 1_500L,
+        )
         mainHandler.postDelayed(stopTick, initialDelay)
     }
 
